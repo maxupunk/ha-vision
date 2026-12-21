@@ -22,6 +22,9 @@
           "host": "Host",
           "port": "Port",
           "api_key": "API Key (optional)"
+        },
+        "data_description": {
+          "api_key": "Leave empty to keep the existing API key."
         }
       }
     },
@@ -111,6 +114,7 @@
       "error": {
         "invalid_url": "Enter a valid RTSP or stream URL.",
         "missing_camera_entity": "Select a Home Assistant camera entity.",
+        "invalid_source_type": "Invalid camera source type.",
         "duplicate_camera": "A camera with this name/ID already exists."
       },
       "abort": {
@@ -221,6 +225,9 @@
     },
     "engine_error": {
       "message": "HA Vision engine error: {detail}"
+    },
+    "invalid_image": {
+      "message": "The provided file is not a valid image."
     }
   }
 }

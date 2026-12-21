@@ -149,7 +149,11 @@ def build_camera_subentry_data(
             }
     elif source_type == SOURCE_TYPE_HA_CAMERA:
         camera_entity_id = str(user_input.get(CONF_CAMERA_ENTITY_ID) or "").strip()
-        if not camera_entity_id:
+        if (
+            not camera_entity_id
+            or not camera_entity_id.startswith("camera.")
+            or len(camera_entity_id) <= len("camera.")
+        ):
             errors[CONF_CAMERA_ENTITY_ID] = "missing_camera_entity"
         else:
             extra = {CONF_CAMERA_ENTITY_ID: camera_entity_id}
@@ -338,7 +342,8 @@ class HaVisionConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             host = str(user_input[CONF_HOST]).strip()
             port = int(user_input[CONF_PORT])
-            api_key = str(user_input.get(CONF_API_KEY) or "").strip()
+            raw_api_key = str(user_input.get(CONF_API_KEY) or "").strip()
+            api_key = raw_api_key if raw_api_key else str(entry.data.get(CONF_API_KEY) or "")
 
             errors = await _async_validate_engine_connection(self.hass, host, port, api_key)
             if not errors:
@@ -347,18 +352,32 @@ class HaVisionConfigFlow(ConfigFlow, domain=DOMAIN):
                     if existing.entry_id != entry.entry_id and existing.unique_id == new_unique_id:
                         return self.async_abort(reason="already_configured")
 
-                return self.async_update_reload_and_abort(
+                self.hass.config_entries.async_update_entry(
                     entry,
                     unique_id=new_unique_id,
                     title=f"HA Vision ({host}:{port})",
-                    data_updates={
+                    data={
+                        **entry.data,
                         CONF_HOST: host,
                         CONF_PORT: port,
                         CONF_API_KEY: api_key,
                     },
                 )
+                return self.async_abort(reason="reconfigure_successful")
 
-        defaults = user_input if user_input is not None else dict(entry.data)
+        defaults = {
+            CONF_HOST: (
+                user_input.get(CONF_HOST, entry.data.get(CONF_HOST, ""))
+                if user_input is not None
+                else entry.data.get(CONF_HOST, "")
+            ),
+            CONF_PORT: (
+                user_input.get(CONF_PORT, entry.data.get(CONF_PORT, DEFAULT_PORT))
+                if user_input is not None
+                else entry.data.get(CONF_PORT, DEFAULT_PORT)
+            ),
+            CONF_API_KEY: "",
+        }
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=_build_connection_schema(defaults),

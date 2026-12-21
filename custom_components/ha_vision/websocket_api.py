@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
-from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -45,8 +45,13 @@ from .const import (
     signal_faces_changed,
     signal_persons_changed,
 )
-from .http import sign_image_url
-from .hub import HaVisionConfigEntry
+from .http import extract_image_id, sign_image_url
+from .hub import (
+    HaVisionConfigEntry,
+    HaVisionHub,
+    cancel_reload_suppression,
+    suppress_next_reload,
+)
 from .models import CameraState, VisionSettings
 
 
@@ -159,14 +164,6 @@ def _send_engine_error(
     connection.send_error(msg_id, "engine_unavailable", str(err))
 
 
-def _extract_image_id(url: str, fallback_id: str) -> str:
-    """Extract an image ID from an engine image URL, falling back to item ID."""
-    if not url:
-        return fallback_id
-    stem = PurePosixPath(url.split("?", 1)[0]).stem
-    return stem or fallback_id
-
-
 def _serialize_camera(
     hass: HomeAssistant,
     entry_id: str,
@@ -235,24 +232,33 @@ async def ws_info(
     hub = entry.runtime_data.hub
     client = entry.runtime_data.client
 
-    health: dict[str, Any] | None = None
-    settings: dict[str, Any] = VisionSettings.from_dict(dict(entry.options)).to_dict()
+    health_res, config_res, persons_res = await asyncio.gather(
+        client.health(),
+        client.get_config(),
+        hub.async_refresh_persons(),
+        return_exceptions=True,
+    )
 
-    try:
-        health = await client.health()
-    except (EngineConnectionError, EngineError):
-        health = None
+    if isinstance(health_res, BaseException):
+        if not isinstance(health_res, (EngineConnectionError, EngineError)):
+            raise health_res
+        health: dict[str, Any] | None = None
+    else:
+        health = health_res
 
-    try:
-        engine_cfg = await client.get_config()
-        settings = engine_cfg.settings.to_dict()
-    except (EngineConnectionError, EngineError):
-        pass
+    if isinstance(config_res, BaseException):
+        if not isinstance(config_res, (EngineConnectionError, EngineError)):
+            raise config_res
+        settings: dict[str, Any] = VisionSettings.from_dict(dict(entry.options)).to_dict()
+    else:
+        settings = config_res.settings.to_dict()
 
-    try:
-        persons = await hub.async_refresh_persons()
-    except (EngineConnectionError, EngineError):
+    if isinstance(persons_res, BaseException):
+        if not isinstance(persons_res, (EngineConnectionError, EngineError)):
+            raise persons_res
         persons = list(hub.persons.values())
+    else:
+        persons = persons_res
 
     camera_ids: list[str] = list(dict.fromkeys([*hub.get_camera_subentries(), *hub.cameras]))
     cameras = [
@@ -445,7 +451,7 @@ async def ws_samples_list(
     serialized: list[dict[str, Any]] = []
     for sample in samples:
         item = sample.to_dict()
-        sample_img_id = _extract_image_id(sample.image_url, sample.id)
+        sample_img_id = extract_image_id(sample.image_url, sample.id)
         item["image_url"] = sign_image_url(hass, entry.entry_id, "sample", sample_img_id)
         serialized.append(item)
 
@@ -514,10 +520,10 @@ async def ws_faces_list(
     items: list[dict[str, Any]] = []
     for face in page.items:
         item = face.to_dict()
-        face_img_id = _extract_image_id(face.image_url, face.id)
+        face_img_id = extract_image_id(face.image_url, face.id)
         item["image_url"] = sign_image_url(hass, entry.entry_id, "face", face_img_id)
         if face.snapshot_url:
-            snap_img_id = _extract_image_id(face.snapshot_url, face.id)
+            snap_img_id = extract_image_id(face.snapshot_url, face.id)
             item["snapshot_url"] = sign_image_url(hass, entry.entry_id, "snapshot", snap_img_id)
         else:
             item["snapshot_url"] = ""
@@ -618,15 +624,24 @@ async def ws_faces_bulk_discard(
         return
 
     client = entry.runtime_data.client
+    sem = asyncio.Semaphore(5)
+
+    async def _discard_one(face_id: str) -> tuple[str, str | None]:
+        async with sem:
+            try:
+                await client.discard_face(face_id)
+            except (EngineConnectionError, EngineError) as err:
+                return face_id, str(err)
+            return face_id, None
+
+    outcomes = await asyncio.gather(*(_discard_one(fid) for fid in msg["face_ids"]))
     discarded: list[str] = []
     failed: list[dict[str, str]] = []
-
-    for face_id in msg["face_ids"]:
-        try:
-            await client.discard_face(face_id)
+    for face_id, error in outcomes:
+        if error is None:
             discarded.append(face_id)
-        except (EngineConnectionError, EngineError) as err:
-            failed.append({"face_id": face_id, "error": str(err)})
+        else:
+            failed.append({"face_id": face_id, "error": error})
 
     connection.send_result(msg["id"], {"discarded": discarded, "failed": failed})
 
@@ -727,15 +742,22 @@ async def ws_cameras_add(
         title=title,
         unique_id=camera_id,
     )
+    should_reload = entry.state is ConfigEntryState.LOADED
+    suppressed = False
+    if should_reload and entry.update_listeners:
+        suppress_next_reload(hass, entry.entry_id)
+        suppressed = True
     try:
         hass.config_entries.async_add_subentry(entry, subentry)
     except ValueError as err:
+        if suppressed:
+            cancel_reload_suppression(hass, entry.entry_id)
         connection.send_error(msg["id"], "duplicate_camera", str(err))
         return
 
-    # async_add_subentry fires registered update listeners (which call async_reload).
-    # Reload explicitly only if no update listener is attached on a loaded entry.
-    if entry.state is ConfigEntryState.LOADED and not entry.update_listeners:
+    # Await reload before returning so immediate follow-up WS calls see the new
+    # camera cleanly instead of racing an asynchronous update-listener reload.
+    if should_reload:
         await hass.config_entries.async_reload(entry.entry_id)
 
     connection.send_result(
@@ -857,7 +879,7 @@ async def ws_cameras_capture_sample(
         return
 
     payload = sample.to_dict()
-    sample_img_id = _extract_image_id(sample.image_url, sample.id)
+    sample_img_id = extract_image_id(sample.image_url, sample.id)
     payload["image_url"] = sign_image_url(hass, entry.entry_id, "sample", sample_img_id)
     connection.send_result(msg["id"], payload)
 
@@ -881,17 +903,28 @@ def ws_subscribe(
         return
 
     entry_id = entry.entry_id
-    hub = entry.runtime_data.hub
     msg_id: int = msg["id"]
 
     @callback
+    def _get_live_hub() -> HaVisionHub | None:
+        current_entry = hass.config_entries.async_get_entry(entry_id)
+        if current_entry is None or getattr(current_entry, "runtime_data", None) is None:
+            return None
+        return cast(HaVisionHub, current_entry.runtime_data.hub)
+
+    @callback
     def _on_camera_state(camera_id: str | None = None) -> None:
-        connection.send_message(
-            websocket_api.event_message(
-                msg_id,
-                {"event": "camera_state", "camera_id": camera_id},
+        payload: dict[str, Any] = {"event": "camera_state", "camera_id": camera_id}
+        live_hub = _get_live_hub()
+        if live_hub is not None and camera_id is not None:
+            payload["camera"] = _serialize_camera(
+                hass,
+                entry_id,
+                camera_id,
+                live_hub.get_camera_name(camera_id),
+                live_hub.get_camera_state(camera_id),
             )
-        )
+        connection.send_message(websocket_api.event_message(msg_id, payload))
 
     @callback
     def _on_persons_changed() -> None:
@@ -907,10 +940,12 @@ def ws_subscribe(
 
     @callback
     def _on_connection_changed() -> None:
+        live_hub = _get_live_hub()
+        connected = live_hub.connected if live_hub is not None else False
         connection.send_message(
             websocket_api.event_message(
                 msg_id,
-                {"event": "connection_changed", "connected": hub.connected},
+                {"event": "connection_changed", "connected": connected},
             )
         )
 

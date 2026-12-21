@@ -54,7 +54,13 @@ class HaVisionCameraImageEntity(HaVisionCameraEntity, ImageEntity):
         self._attr_translation_key = f"last_{kind}"
         self._attr_unique_id = f"{entry.entry_id}_{camera_id}_last_{kind}"
         self._last_ts: float | None = None
+        self._last_available: bool | None = None
         self._sync_timestamp_from_state()
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to hub updates and record initial availability."""
+        await super().async_added_to_hass()
+        self._last_available = self.available
 
     def _current_event_ts(self) -> float | None:
         """Return timestamp of the latest relevant detection event."""
@@ -68,9 +74,15 @@ class HaVisionCameraImageEntity(HaVisionCameraEntity, ImageEntity):
         return None
 
     def _sync_timestamp_from_state(self) -> bool:
-        """Update image_last_updated if a newer timestamp is observed."""
+        """Update image_last_updated when timestamp changes or resets to None."""
         ts = self._current_event_ts()
-        if ts is not None and ts != self._last_ts:
+        if ts is None:
+            if self._last_ts is not None:
+                self._last_ts = None
+                self._attr_image_last_updated = None
+                return True
+            return False
+        if ts != self._last_ts:
             self._last_ts = ts
             self._attr_image_last_updated = (
                 dt_util.utc_from_timestamp(ts) if ts > 0 else dt_util.utcnow()
@@ -80,9 +92,21 @@ class HaVisionCameraImageEntity(HaVisionCameraEntity, ImageEntity):
 
     @callback
     def _handle_camera_update(self) -> None:
-        """Refresh image timestamp when a new person or face event arrives."""
-        self._sync_timestamp_from_state()
-        self.async_write_ha_state()
+        """Refresh entity state only when image timestamp or availability changed."""
+        ts_changed = self._sync_timestamp_from_state()
+        avail = self.available
+        avail_changed = self._last_available is None or avail != self._last_available
+        if ts_changed or avail_changed:
+            self._last_available = avail
+            self.async_write_ha_state()
+
+    @callback
+    def _async_on_connection_changed(self) -> None:
+        """Write state only when availability actually changed."""
+        avail = self.available
+        if self._last_available is None or avail != self._last_available:
+            self._last_available = avail
+            self.async_write_ha_state()
 
     async def async_image(self) -> bytes | None:
         """Fetch latest JPEG bytes from the HA Vision engine."""

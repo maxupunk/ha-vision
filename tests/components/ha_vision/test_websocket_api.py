@@ -473,7 +473,19 @@ async def test_ws_subscribe_events_and_cleanup(
     async_dispatcher_send(hass, signal_camera_state(entry.entry_id), "laboratorio")
     ev1 = await ws.receive_json()
     assert ev1["type"] == "event"
-    assert ev1["event"] == {"event": "camera_state", "camera_id": "laboratorio"}
+    assert ev1["event"]["event"] == "camera_state"
+    assert ev1["event"]["camera_id"] == "laboratorio"
+    cam_payload = ev1["event"]["camera"]
+    assert cam_payload["id"] == "laboratorio"
+    assert cam_payload["name"] == "Laboratório"
+    assert cam_payload["occupancy"] is True
+    assert cam_payload["person_count"] == 1
+    assert "authSig=" in cam_payload["snapshot_url"]
+
+    # Broadcast with camera_id=None omits single camera object
+    async_dispatcher_send(hass, signal_camera_state(entry.entry_id))
+    ev1b = await ws.receive_json()
+    assert ev1b["event"] == {"event": "camera_state", "camera_id": None}
 
     async_dispatcher_send(hass, signal_persons_changed(entry.entry_id))
     ev2 = await ws.receive_json()
@@ -628,4 +640,130 @@ async def test_ws_cameras_add_placeholder_validation_and_reload(
     assert resp_dup["success"] is False
     assert resp_dup["error"]["code"] == "duplicate_camera"
 
+    # Adding another camera and calling ha_vision/info IMMEDIATELY (no race!)
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        await ws.send_json(
+            {
+                "id": 5,
+                "type": "ha_vision/cameras/add",
+                "name": "Cozinha",
+                "detect_url": detect_url,
+            }
+        )
+        resp_add2 = await ws.receive_json()
+        assert resp_add2["success"] is True
+
+        await ws.send_json({"id": 6, "type": "ha_vision/info"})
+        resp_info = await ws.receive_json()
+        assert resp_info["success"] is True
+        cam_ids = [c["id"] for c in resp_info["result"]["cameras"]]
+        assert "cozinha" in cam_ids
+
     await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_ws_subscribe_resolves_live_hub_after_reload(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+) -> None:
+    """ws_subscribe resolves live hub dynamically so reloads never leave stale connected=False."""
+    entry, client, old_hub = _setup_entry_and_ws(hass)
+    ws = await hass_ws_client(hass)
+
+    await ws.send_json({"id": 20, "type": "ha_vision/subscribe", "entry_id": entry.entry_id})
+    resp = await ws.receive_json()
+    assert resp["success"] is True
+
+    # Simulate entry reload: old_hub becomes disconnected, entry.runtime_data gets a new live hub
+    old_hub.connected = False
+    new_hub = HaVisionHub(hass, entry, client)
+    new_hub.connected = True
+    new_hub.cameras["laboratorio"] = CameraState(
+        camera_id="laboratorio",
+        occupancy=False,
+        person_count=0,
+        status="online",
+        enabled=True,
+    )
+    entry.runtime_data = HaVisionRuntimeData(client=client, hub=new_hub)
+
+    async_dispatcher_send(hass, signal_connection_changed(entry.entry_id))
+    ev_conn = await ws.receive_json()
+    assert ev_conn["event"] == {"event": "connection_changed", "connected": True}
+
+    async_dispatcher_send(hass, signal_camera_state(entry.entry_id), "laboratorio")
+    ev_cam = await ws.receive_json()
+    assert ev_cam["event"]["event"] == "camera_state"
+    assert ev_cam["event"]["camera"]["occupancy"] is False
+    assert ev_cam["event"]["camera"]["person_count"] == 0
+
+
+async def test_ws_info_runs_concurrently_and_bulk_discard_is_bounded(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+) -> None:
+    """ws_info fetches health/config/persons concurrently; bulk_discard bounds concurrency to 5."""
+    import asyncio
+
+    _, client, _ = _setup_entry_and_ws(hass)
+    ws = await hass_ws_client(hass)
+
+    # 1. Verify ws_info calls health, get_config, and list_persons concurrently
+    started = 0
+    all_started = asyncio.Event()
+
+    async def _barrier_wait() -> None:
+        nonlocal started
+        started += 1
+        if started >= 3:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=2.0)
+
+    async def _health() -> dict[str, object]:
+        await _barrier_wait()
+        return {"status": "ok"}
+
+    async def _get_config() -> EngineConfig:
+        await _barrier_wait()
+        return EngineConfig(settings=VisionSettings(max_pitch=0.32))
+
+    async def _list_persons() -> list[Person]:
+        await _barrier_wait()
+        return [Person(id="p-1", name="Maxuel")]
+
+    client.health = AsyncMock(side_effect=_health)
+    client.get_config = AsyncMock(side_effect=_get_config)
+    client.list_persons = AsyncMock(side_effect=_list_persons)
+
+    await ws.send_json({"id": 30, "type": "ha_vision/info"})
+    info_resp = await ws.receive_json()
+    assert info_resp["success"] is True
+    assert info_resp["result"]["settings"]["max_pitch"] == 0.32
+
+    # 2. Verify ws_faces_bulk_discard bounds concurrency <= 5 and separates discarded/failed
+    active = 0
+    max_active = 0
+
+    async def _bounded_discard(face_id: str) -> dict[str, str]:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        if face_id == "f-bad":
+            raise EngineError("Gone", status=404, reason="not_found")
+        return {"status": "discarded"}
+
+    client.discard_face = AsyncMock(side_effect=_bounded_discard)
+    face_ids = [f"f-{i}" for i in range(9)] + ["f-bad"]
+    await ws.send_json({"id": 31, "type": "ha_vision/faces/bulk_discard", "face_ids": face_ids})
+    bulk_resp = await ws.receive_json()
+    assert bulk_resp["success"] is True
+    assert max_active <= 5
+    assert max_active >= 2
+    assert bulk_resp["result"]["discarded"] == [f"f-{i}" for i in range(9)]
+    assert len(bulk_resp["result"]["failed"]) == 1
+    assert bulk_resp["result"]["failed"][0]["face_id"] == "f-bad"

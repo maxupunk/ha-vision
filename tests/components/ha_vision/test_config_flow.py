@@ -127,15 +127,19 @@ async def test_user_flow_connection_and_auth_errors(hass: HomeAssistant) -> None
 
 
 async def test_reconfigure_flow(hass: HomeAssistant) -> None:
-    """Test updating host, port, and API key via reconfigure step."""
-    entry = create_mock_entry(subentries=[])
+    """Test reconfigure preserves blank API key, updates explicit key, and reloads once."""
+    entry = create_mock_entry(api_key="existing-secret-key", subentries=[])
     fake_client = FakeEngineClient()
     await setup_integration(hass, entry, fake_client)
 
     result = await entry.start_reconfigure_flow(hass)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
+    # Stored API key must NOT be echoed back as form default
+    api_key_marker = next(k for k in result["data_schema"].schema if k.schema == CONF_API_KEY)
+    assert api_key_marker.default() == ""
 
+    # 1. Submitting with blank API key preserves existing key and triggers a single reload
     with (
         patch(
             "custom_components.ha_vision.config_flow.EngineClient.health",
@@ -147,10 +151,15 @@ async def test_reconfigure_flow(hass: HomeAssistant) -> None:
         ),
         patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
         patch("custom_components.ha_vision.panel.async_setup_panel"),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload,
     ):
         result2 = await hass.config_entries.flow.async_configure(
             result["flow_id"],
-            {CONF_HOST: "10.0.0.201", CONF_PORT: 9000, CONF_API_KEY: "new-key"},
+            {CONF_HOST: "10.0.0.201", CONF_PORT: 9000, CONF_API_KEY: ""},
         )
         await hass.async_block_till_done()
 
@@ -158,7 +167,40 @@ async def test_reconfigure_flow(hass: HomeAssistant) -> None:
     assert result2["reason"] == "reconfigure_successful"
     assert entry.data[CONF_HOST] == "10.0.0.201"
     assert entry.data[CONF_PORT] == 9000
+    assert entry.data[CONF_API_KEY] == "existing-secret-key"
+    assert mock_reload.call_count == 1
+
+    # 2. Submitting an explicit new API key updates it and reloads once
+    result3 = await entry.start_reconfigure_flow(hass)
+    with (
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.health",
+            new=AsyncMock(return_value={"status": "ok"}),
+        ),
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.get_config",
+            new=AsyncMock(return_value=EngineConfig()),
+        ),
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+        patch.object(
+            hass.config_entries,
+            "async_reload",
+            wraps=hass.config_entries.async_reload,
+        ) as mock_reload2,
+    ):
+        result4 = await hass.config_entries.flow.async_configure(
+            result3["flow_id"],
+            {CONF_HOST: "10.0.0.202", CONF_PORT: 9001, CONF_API_KEY: "new-key"},
+        )
+        await hass.async_block_till_done()
+
+    assert result4["type"] is FlowResultType.ABORT
+    assert result4["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_HOST] == "10.0.0.202"
+    assert entry.data[CONF_PORT] == 9001
     assert entry.data[CONF_API_KEY] == "new-key"
+    assert mock_reload2.call_count == 1
 
 
 async def test_options_flow(hass: HomeAssistant) -> None:
@@ -167,7 +209,7 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     assert defaults.max_motion == 0.05
     assert defaults.min_det_score == 0.78
     assert defaults.min_sharpness == 80.0
-    assert defaults.max_pitch == 0.28
+    assert defaults.max_pitch == 0.32
 
     entry = create_mock_entry(subentries=[])
     fake_client = FakeEngineClient()
@@ -367,3 +409,47 @@ async def test_camera_subentry_accepts_env_placeholder_rtsp_urls(hass: HomeAssis
     sub = next(iter(entry.subentries.values()))
     assert sub.data[CONF_DETECT_URL] == detect_placeholder
     assert sub.data[CONF_RECORD_URL] == record_placeholder
+
+
+def test_build_camera_subentry_validation_and_translations() -> None:
+    """Validate camera.* prefix check, invalid_source_type, and translation completeness."""
+    import json
+    from pathlib import Path
+
+    from custom_components.ha_vision.config_flow import build_camera_subentry_data
+
+    entry = create_mock_entry(subentries=[])
+
+    # Non-camera entity ID rejected
+    _, _, errs = build_camera_subentry_data(
+        entry,
+        name="Sensor Wrong",
+        source_type=SOURCE_TYPE_HA_CAMERA,
+        user_input={CONF_CAMERA_ENTITY_ID: "sensor.living_room"},
+    )
+    assert errs == {CONF_CAMERA_ENTITY_ID: "missing_camera_entity"}
+
+    # Bare "camera." prefix rejected
+    _, _, errs2 = build_camera_subentry_data(
+        entry,
+        name="Empty Camera",
+        source_type=SOURCE_TYPE_HA_CAMERA,
+        user_input={CONF_CAMERA_ENTITY_ID: "camera."},
+    )
+    assert errs2 == {CONF_CAMERA_ENTITY_ID: "missing_camera_entity"}
+
+    # Invalid source type rejected
+    _, _, errs3 = build_camera_subentry_data(
+        entry,
+        name="Unknown Source",
+        source_type="ftp",
+        user_input={},
+    )
+    assert errs3 == {CONF_SOURCE_TYPE: "invalid_source_type"}
+
+    # Translation files contain invalid_source_type and invalid_image
+    base = Path("custom_components/ha_vision")
+    for rel in ("strings.json", "translations/en.json", "translations/pt-BR.json"):
+        payload = json.loads((base / rel).read_text(encoding="utf-8"))
+        assert "invalid_source_type" in payload["config_subentries"]["camera"]["error"]
+        assert "invalid_image" in payload["exceptions"]

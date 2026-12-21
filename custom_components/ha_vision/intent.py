@@ -46,10 +46,10 @@ def _format_speech(
         if len(known_list) == 1 and unknown_count == 0:
             name, conf = known_list[0]
             pct = round(conf * 100)
-            return f"Estou vendo {name} na {camera_name} ({pct}%)."
+            return f"Estou vendo {name} em {camera_name} ({pct}%)."
         if len(known_list) >= 1 and unknown_count == 0:
             joined = _join_names([n for n, _ in known_list], "e")
-            return f"Estou vendo {joined} na {camera_name}."
+            return f"Estou vendo {joined} em {camera_name}."
         if len(known_list) >= 1 and unknown_count > 0:
             joined = _join_names([n for n, _ in known_list], "e")
             unk = (
@@ -57,12 +57,12 @@ def _format_speech(
                 if unknown_count == 1
                 else f"{unknown_count} pessoas desconhecidas"
             )
-            return f"Estou vendo {joined} e {unk} na {camera_name}."
+            return f"Estou vendo {joined} e {unk} em {camera_name}."
         if unknown_count == 1:
-            return f"Há uma pessoa desconhecida na {camera_name}."
+            return f"Há uma pessoa desconhecida em {camera_name}."
         if unknown_count > 1:
-            return f"Há {unknown_count} pessoas desconhecidas na {camera_name}."
-        return f"Não reconheço ninguém na {camera_name} no momento."
+            return f"Há {unknown_count} pessoas desconhecidas em {camera_name}."
+        return f"Não reconheço ninguém em {camera_name} no momento."
 
     if len(known_list) == 1 and unknown_count == 0:
         name, conf = known_list[0]

@@ -17,6 +17,7 @@ from custom_components.ha_vision.http import (
     MAX_UPLOAD_BYTES,
     HaVisionImageView,
     HaVisionSampleUploadView,
+    extract_image_id,
     sign_image_url,
 )
 from custom_components.ha_vision.hub import HaVisionHub, HaVisionRuntimeData
@@ -109,17 +110,62 @@ async def test_image_proxy_signed_url_success(
     getattr(mock_client, expected_method).assert_awaited_once_with(*expected_args)
 
 
-async def test_image_proxy_requires_auth_without_signature(
+async def test_image_proxy_missing_or_expired_signature_returns_403_not_401(
     hass: HomeAssistant,
     hass_client_no_auth: ClientSessionGenerator,
 ) -> None:
-    """Unsigned requests without auth token are rejected with 401."""
+    """Missing/expired authSig without Authorization header returns 403 (prevents IP ban)."""
     entry, _ = _attach_mock_entry(hass)
     await _register_views(hass)
 
     http_client = await hass_client_no_auth()
+
+    # Plain unsigned request -> 403 Forbidden (not 401)
     resp = await http_client.get(f"/api/ha_vision/image/{entry.entry_id}/face/f1")
-    assert resp.status == 401
+    assert resp.status == 403
+
+    # Expired/invalid authSig without Authorization header -> 403 Forbidden (not 401)
+    resp_expired = await http_client.get(
+        f"/api/ha_vision/image/{entry.entry_id}/face/f1?authSig=expired.invalid.token"
+    )
+    assert resp_expired.status == 403
+
+    # Invalid Authorization: Bearer header -> 401 Unauthorized (real auth attempt)
+    resp_bearer = await http_client.get(
+        f"/api/ha_vision/image/{entry.entry_id}/face/f1",
+        headers={"Authorization": "Bearer invalid-token"},
+    )
+    assert resp_bearer.status == 401
+
+
+async def test_image_proxy_non_admin_bearer_restricted_on_admin_kinds(
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    hass_read_only_access_token: str,
+) -> None:
+    """Non-admin Bearer users are forbidden from face/sample/snapshot but allowed camera_*."""
+    entry, mock_client = _attach_mock_entry(hass)
+    await _register_views(hass)
+
+    ro_client = await hass_client(access_token=hass_read_only_access_token)
+
+    for admin_kind in ("face", "sample", "snapshot"):
+        resp = await ro_client.get(f"/api/ha_vision/image/{entry.entry_id}/{admin_kind}/item-1")
+        assert resp.status == 403
+    mock_client.get_image.assert_not_called()
+
+    for cam_kind in ("camera_person", "camera_face", "camera_snapshot"):
+        resp = await ro_client.get(
+            f"/api/ha_vision/image/{entry.entry_id}/{cam_kind}/laboratorio"
+        )
+        assert resp.status == 200
+
+
+def test_extract_image_id_helper() -> None:
+    """Shared extract_image_id handles engine URLs, query strings, and empty fallback."""
+    assert extract_image_id("/api/images/sample/samp-42.jpg", "fallback") == "samp-42"
+    assert extract_image_id("/api/images/face/f-9.jpg?v=1", "fallback") == "f-9"
+    assert extract_image_id("", "fallback-id") == "fallback-id"
 
 
 async def test_image_proxy_error_cases(
@@ -179,7 +225,15 @@ async def test_sample_upload_success(
 
 @pytest.mark.parametrize(
     "reason",
-    ["no_face", "multiple_faces", "blurry", "too_small", "not_frontal", "low_confidence"],
+    [
+        "no_face",
+        "multiple_faces",
+        "blurry",
+        "too_small",
+        "not_frontal",
+        "low_confidence",
+        "invalid_image",
+    ],
 )
 async def test_sample_upload_422_quality_reasons(
     hass: HomeAssistant,

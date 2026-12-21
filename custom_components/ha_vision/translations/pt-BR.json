@@ -22,6 +22,9 @@
           "host": "Host",
           "port": "Porta",
           "api_key": "Chave de API (opcional)"
+        },
+        "data_description": {
+          "api_key": "Deixe em branco para manter a chave de API atual."
         }
       }
     },
@@ -111,6 +114,7 @@
       "error": {
         "invalid_url": "Informe uma URL RTSP ou de stream válida.",
         "missing_camera_entity": "Selecione uma entidade de câmera do Home Assistant.",
+        "invalid_source_type": "Tipo de fonte de câmera inválido.",
         "duplicate_camera": "Já existe uma câmera com este nome/identificador."
       },
       "abort": {
@@ -221,6 +225,9 @@
     },
     "engine_error": {
       "message": "Erro no motor HA Vision: {detail}"
+    },
+    "invalid_image": {
+      "message": "O arquivo enviado não é uma imagem válida."
     }
   }
 }

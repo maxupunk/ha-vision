@@ -126,7 +126,7 @@ async def test_assist_intent_pt_br_en_and_area_matching(hass: HomeAssistant) -> 
         {"camera": {"value": "Entrada"}},
         language="pt-BR",
     )
-    assert res.speech["plain"]["speech"] == "Estou vendo Maxuel na Recepção (92%)."
+    assert res.speech["plain"]["speech"] == "Estou vendo Maxuel em Recepção (92%)."
 
     # 2. pt-BR multiple known persons
     fake_client.identify_results = [
@@ -140,7 +140,7 @@ async def test_assist_intent_pt_br_en_and_area_matching(hass: HomeAssistant) -> 
         {"camera": {"value": "recepcao"}},
         language="pt-BR",
     )
-    assert res_multi.speech["plain"]["speech"] == "Estou vendo Maxuel e Debora na Recepção."
+    assert res_multi.speech["plain"]["speech"] == "Estou vendo Maxuel e Debora em Recepção."
 
     # 3. pt-BR unknown person only
     fake_client.identify_results = [
@@ -153,7 +153,7 @@ async def test_assist_intent_pt_br_en_and_area_matching(hass: HomeAssistant) -> 
         {"camera": {"value": "Recepção"}},
         language="pt-BR",
     )
-    assert res_unk.speech["plain"]["speech"] == "Há uma pessoa desconhecida na Recepção."
+    assert res_unk.speech["plain"]["speech"] == "Há uma pessoa desconhecida em Recepção."
 
     # 4. pt-BR nobody
     fake_client.identify_results = []
@@ -164,7 +164,7 @@ async def test_assist_intent_pt_br_en_and_area_matching(hass: HomeAssistant) -> 
         {"camera": {"value": "Recepção"}},
         language="pt-BR",
     )
-    assert res_none.speech["plain"]["speech"] == "Não reconheço ninguém na Recepção no momento."
+    assert res_none.speech["plain"]["speech"] == "Não reconheço ninguém em Recepção no momento."
 
     # 5. English single person
     fake_client.identify_results = [
@@ -275,3 +275,107 @@ async def test_diagnostics_redacts_query_path_credentials(hass: HomeAssistant) -
     assert subs_by_cam["nvr_placeholder"]["record_url"] == placeholder_url
 
     await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_services_area_aliases_filler_words_duration_cap_and_pt_phrasing(
+    hass: HomeAssistant,
+) -> None:
+    """Test area.aliases, voice filler words, short-token rejection, duration cap, and phrasing."""
+    import voluptuous as vol
+
+    from custom_components.ha_vision.services import resolve_camera
+
+    fake_client = FakeEngineClient()
+    entry = create_mock_entry(
+        subentries=[
+            make_rtsp_camera_subentry("Laboratório", "laboratorio"),
+            make_rtsp_camera_subentry("Cozinha", "cozinha"),
+            make_rtsp_camera_subentry("Sala de Jantar", "sala_de_jantar"),
+        ]
+    )
+    await setup_integration(hass, entry, fake_client)
+
+    # Assign area with aliases to laboratorio
+    area_reg = ar.async_get(hass)
+    area = area_reg.async_create("Oficina", aliases={"Bancada", "Lab Principal"})
+    dev_reg = dr.async_get(hass)
+    lab_dev = dev_reg.async_get_device_by_identifier(
+        camera_device_identifier(entry.entry_id, "laboratorio"),
+        entry.entry_id,
+    )
+    assert lab_dev is not None
+    dev_reg.async_update_device(lab_dev.id, area_id=area.id)
+
+    # Area alias exact match & partial match
+    resolved_alias = resolve_camera(hass, camera_query="Bancada")
+    assert resolved_alias is not None and resolved_alias[1] == "laboratorio"
+    resolved_alias_filler = resolve_camera(hass, camera_query="câmera na bancada")
+    assert resolved_alias_filler is not None and resolved_alias_filler[1] == "laboratorio"
+
+    # Voice queries with pt-BR/en filler words
+    resolved_cozinha = resolve_camera(hass, camera_query="câmera da cozinha")
+    assert resolved_cozinha is not None and resolved_cozinha[1] == "cozinha"
+    resolved_sala = resolve_camera(hass, camera_query="the camera in sala de jantar")
+    assert resolved_sala is not None and resolved_sala[1] == "sala_de_jantar"
+
+    # Short/filler-only queries must NOT false-match any camera
+    assert resolve_camera(hass, camera_query="a") is None
+    assert resolve_camera(hass, camera_query="de") is None
+    assert resolve_camera(hass, camera_query="câmera da") is None
+    assert resolve_camera(hass, camera_query="la") is None
+
+    # Natural pt-BR phrasing for masculine room name ("em Laboratório", not "na Laboratório")
+    res_lab = await intent.async_handle(
+        hass,
+        "test",
+        INTENT_WHO_IS_THERE,
+        {"camera": {"value": "Laboratório"}},
+        language="pt-BR",
+    )
+    assert res_lab.speech["plain"]["speech"] == "Estou vendo Maxuel em Laboratório (92%)."
+
+    # Explicit area_id target works via ha_vision.identify
+    resp_area = await hass.services.async_call(
+        DOMAIN,
+        SERVICE_IDENTIFY,
+        {"area_id": [area.id]},
+        blocking=True,
+        return_response=True,
+    )
+    assert resp_area["camera_id"] == "laboratorio"
+
+    # duration_s > 15.0 is rejected consistently
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_IDENTIFY,
+            {"camera": "laboratorio", "duration_s": 20.0},
+            blocking=True,
+            return_response=True,
+        )
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_CAPTURE_SAMPLE,
+            {"camera": "laboratorio", "person": "Maxuel", "duration_s": 20.0},
+            blocking=True,
+        )
+
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+def test_services_yaml_target_and_duration_schema() -> None:
+    """services.yaml target block validates against HA TargetSelector and caps duration_s at 15."""
+    from pathlib import Path
+
+    from homeassistant.helpers.selector import TargetSelector
+    import yaml
+
+    svc_yaml = yaml.safe_load(
+        Path("custom_components/ha_vision/services.yaml").read_text(encoding="utf-8")
+    )
+    for svc_name in ("identify", "capture_sample"):
+        validated = TargetSelector.CONFIG_SCHEMA(svc_yaml[svc_name]["target"])
+        assert validated["entity"] == [{"integration": "ha_vision"}]
+        assert validated["device"] == [{"integration": "ha_vision"}]
+        assert svc_yaml[svc_name]["fields"]["duration_s"]["selector"]["number"]["max"] == 15.0

@@ -6,6 +6,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
@@ -17,6 +18,7 @@ from homeassistant.util import slugify
 from .api import EngineClient, EngineConnectionError, EngineError
 from .const import (
     CAMERA_STATUS_DISABLED,
+    CAMERA_UNAVAILABLE_STATUSES,
     CONF_CAMERA_ENTITY_ID,
     CONF_CAMERA_ID,
     CONF_DETECT_URL,
@@ -53,6 +55,36 @@ _LOGGER = logging.getLogger(__name__)
 
 _RECONNECT_INITIAL_DELAY_S = 1.0
 _RECONNECT_MAX_DELAY_S = 30.0
+_HA_CAMERA_RETRY_DELAYS_S: tuple[float, ...] = (15.0, 30.0, 60.0)
+_HA_CAMERA_REFRESH_COOLDOWN_S: float = 60.0
+_SUPPRESS_RELOAD_KEY = f"{DOMAIN}_suppress_reload"
+
+
+def suppress_next_reload(hass: HomeAssistant, entry_id: str) -> None:
+    """Suppress one pending _async_update_listener reload for entry_id."""
+    counts: dict[str, int] = hass.data.setdefault(_SUPPRESS_RELOAD_KEY, {})
+    counts[entry_id] = counts.get(entry_id, 0) + 1
+
+
+def cancel_reload_suppression(hass: HomeAssistant, entry_id: str) -> None:
+    """Decrement a pending reload suppression counter for entry_id."""
+    counts: dict[str, int] | None = hass.data.get(_SUPPRESS_RELOAD_KEY)
+    if not counts:
+        return
+    remaining = counts.get(entry_id, 0) - 1
+    if remaining > 0:
+        counts[entry_id] = remaining
+    else:
+        counts.pop(entry_id, None)
+
+
+def consume_reload_suppression(hass: HomeAssistant, entry_id: str) -> bool:
+    """Return True and consume one reload suppression if a reload should be skipped."""
+    counts: dict[str, int] | None = hass.data.get(_SUPPRESS_RELOAD_KEY)
+    if not counts or counts.get(entry_id, 0) <= 0:
+        return False
+    cancel_reload_suppression(hass, entry_id)
+    return True
 
 
 @dataclass(slots=True)
@@ -106,10 +138,16 @@ class HaVisionHub:
         self.connected: bool = False
         self.cameras: dict[str, CameraState] = {}
         self.persons: dict[str, Person] = {}
+        self.persons_synced: bool = False
         self.person_last_camera: dict[str, dict[str, Any]] = {}
 
         self._ws_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._ha_camera_urls: dict[str, str] = {}
+        self._unresolved_ha_cameras: set[str] = set()
+        self._ha_camera_retry_task: asyncio.Task[None] | None = None
+        self._ha_camera_refresh_last_ts: dict[str, float] = {}
+        self._ha_camera_refresh_tasks: dict[str, asyncio.Task[None]] = {}
 
     @property
     def entry_id(self) -> str:
@@ -146,8 +184,14 @@ class HaVisionHub:
         self._stop_event.clear()
 
         # Seed default camera states from configured subentries.
-        for cam_id in self.get_camera_subentries():
-            self.cameras.setdefault(cam_id, CameraState(camera_id=cam_id))
+        for cam_id, subentry in self.get_camera_subentries().items():
+            self.cameras.setdefault(
+                cam_id,
+                CameraState(
+                    camera_id=cam_id,
+                    enabled=bool(subentry.data.get(CONF_ENABLED, True)),
+                ),
+            )
 
         # Initial persons fetch (non-fatal if transiently unavailable).
         try:
@@ -160,15 +204,27 @@ class HaVisionHub:
             self._ws_loop(),
             name=f"{DOMAIN}_ws_{self.entry_id}",
         )
+        if self._unresolved_ha_cameras:
+            self._schedule_ha_camera_retry()
 
     async def async_stop(self) -> None:
-        """Stop the background WebSocket listener cleanly."""
+        """Stop the background WebSocket listener and retry tasks cleanly."""
         self._stop_event.set()
+        tasks_to_cancel: list[asyncio.Task[None]] = []
         if self._ws_task is not None:
-            self._ws_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._ws_task
+            tasks_to_cancel.append(self._ws_task)
             self._ws_task = None
+        if self._ha_camera_retry_task is not None:
+            tasks_to_cancel.append(self._ha_camera_retry_task)
+            self._ha_camera_retry_task = None
+        if self._ha_camera_refresh_tasks:
+            tasks_to_cancel.extend(self._ha_camera_refresh_tasks.values())
+            self._ha_camera_refresh_tasks.clear()
+        for task in tasks_to_cancel:
+            task.cancel()
+        for task in tasks_to_cancel:
+            with suppress(asyncio.CancelledError):
+                await task
         if self.connected:
             self.connected = False
             async_dispatcher_send(self.hass, signal_connection_changed(self.entry_id))
@@ -177,16 +233,23 @@ class HaVisionHub:
         """Fetch latest person list from engine and update local cache."""
         persons = await self.client.list_persons()
         self.persons = {person.id: person for person in persons}
+        self.persons_synced = True
         # Clean up stale sightings for deleted persons.
         for pid in list(self.person_last_camera):
             if pid not in self.persons:
                 self.person_last_camera.pop(pid, None)
         return persons
 
-    async def async_build_engine_config(self) -> EngineConfig:
+    async def async_build_engine_config(
+        self,
+        *,
+        prefetched_ha_urls: dict[str, str] | None = None,
+    ) -> EngineConfig:
         """Build EngineConfig from entry options and camera subentries."""
         settings = VisionSettings.from_dict(dict(self.entry.options))
         cameras: list[CameraConfig] = []
+        resolved_ha_urls: dict[str, str] = {}
+        unresolved_ha_cameras: set[str] = set()
 
         for cam_id, subentry in self.get_camera_subentries().items():
             data = subentry.data
@@ -197,9 +260,12 @@ class HaVisionHub:
             record_url: str | None = None
             if source_type == SOURCE_TYPE_HA_CAMERA:
                 entity_id = str(data.get(CONF_CAMERA_ENTITY_ID, ""))
-                if entity_id:
+                if prefetched_ha_urls and cam_id in prefetched_ha_urls:
+                    detect_url = prefetched_ha_urls[cam_id]
+                elif entity_id:
                     detect_url = await _resolve_ha_camera_stream(self.hass, entity_id)
                 if not detect_url:
+                    unresolved_ha_cameras.add(cam_id)
                     _LOGGER.warning(
                         "Skipping camera %s (%s): could not obtain stream URL from %s",
                         name,
@@ -207,6 +273,7 @@ class HaVisionHub:
                         entity_id,
                     )
                     continue
+                resolved_ha_urls[cam_id] = detect_url
             else:
                 detect_url = str(data.get(CONF_DETECT_URL, "")).strip()
                 raw_record = data.get(CONF_RECORD_URL)
@@ -243,11 +310,17 @@ class HaVisionHub:
                 )
             )
 
+        self._ha_camera_urls = resolved_ha_urls
+        self._unresolved_ha_cameras = unresolved_ha_cameras
         return EngineConfig(settings=settings, cameras=cameras)
 
-    async def async_push_config(self) -> EngineConfig:
+    async def async_push_config(
+        self,
+        *,
+        prefetched_ha_urls: dict[str, str] | None = None,
+    ) -> EngineConfig:
         """Build and push full configuration to the engine."""
-        config = await self.async_build_engine_config()
+        config = await self.async_build_engine_config(prefetched_ha_urls=prefetched_ha_urls)
         saved = await self.client.put_config(config)
 
         # Ensure camera cache contains all pushed cameras and drops removed ones.
@@ -262,12 +335,139 @@ class HaVisionHub:
             if cam_id not in configured_ids and cam_id not in self.get_camera_subentries():
                 self.cameras.pop(cam_id, None)
 
+        if self._unresolved_ha_cameras and self._ws_task is not None and not self._ws_task.done():
+            self._schedule_ha_camera_retry()
+
         async_dispatcher_send(self.hass, signal_camera_state(self.entry_id))
         return saved
 
+    def _schedule_ha_camera_retry(self) -> None:
+        """Schedule bounded background retries for unresolved HA camera stream sources."""
+        if self._stop_event.is_set() or not self._unresolved_ha_cameras:
+            return
+        if self._ha_camera_retry_task is not None and not self._ha_camera_retry_task.done():
+            return
+        self._ha_camera_retry_task = self.entry.async_create_background_task(
+            self.hass,
+            self._ha_camera_retry_loop(),
+            name=f"{DOMAIN}_ha_cam_retry_{self.entry_id}",
+        )
+
+    async def _ha_camera_retry_loop(self) -> None:
+        """Retry resolving HA camera stream URLs after startup with bounded backoff."""
+        try:
+            for delay in _HA_CAMERA_RETRY_DELAYS_S:
+                if self._stop_event.is_set() or not self._unresolved_ha_cameras:
+                    return
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                    return
+                except TimeoutError:
+                    pass
+                if self._stop_event.is_set() or not self._unresolved_ha_cameras:
+                    return
+
+                subentries = self.get_camera_subentries()
+                resolved_now: dict[str, str] = {}
+                for cam_id in list(self._unresolved_ha_cameras):
+                    sub = subentries.get(cam_id)
+                    if sub is None:
+                        self._unresolved_ha_cameras.discard(cam_id)
+                        continue
+                    entity_id = str(sub.data.get(CONF_CAMERA_ENTITY_ID, ""))
+                    if not entity_id:
+                        self._unresolved_ha_cameras.discard(cam_id)
+                        continue
+                    url = await _resolve_ha_camera_stream(self.hass, entity_id)
+                    if url:
+                        resolved_now[cam_id] = url
+
+                if resolved_now:
+                    try:
+                        await self.async_push_config(prefetched_ha_urls=resolved_now)
+                    except (EngineConnectionError, EngineError) as err:
+                        _LOGGER.warning(
+                            "Failed to push config after HA camera stream retry: %s", err
+                        )
+                    if not self._unresolved_ha_cameras:
+                        return
+        finally:
+            self._ha_camera_retry_task = None
+
+    def _maybe_schedule_ha_camera_refresh(self, camera_id: str) -> None:
+        """Re-resolve stream URL for an HA camera on offline/error with cooldown."""
+        if self._stop_event.is_set():
+            return
+        subentry = self.get_camera_subentries().get(camera_id)
+        if subentry is None or subentry.data.get(CONF_SOURCE_TYPE) != SOURCE_TYPE_HA_CAMERA:
+            return
+        entity_id = str(subentry.data.get(CONF_CAMERA_ENTITY_ID, ""))
+        if not entity_id:
+            return
+        now = time.monotonic()
+        last_ts = self._ha_camera_refresh_last_ts.get(camera_id)
+        if last_ts is not None and (now - last_ts) < _HA_CAMERA_REFRESH_COOLDOWN_S:
+            return
+        existing_task = self._ha_camera_refresh_tasks.get(camera_id)
+        if existing_task is not None and not existing_task.done():
+            return
+        self._ha_camera_refresh_last_ts[camera_id] = now
+        self._ha_camera_refresh_tasks[camera_id] = self.entry.async_create_background_task(
+            self.hass,
+            self._async_refresh_ha_camera_stream(camera_id, entity_id),
+            name=f"{DOMAIN}_ha_cam_refresh_{self.entry_id}_{camera_id}",
+        )
+
+    async def _async_refresh_ha_camera_stream(self, camera_id: str, entity_id: str) -> None:
+        """Resolve latest stream URL for camera_id and push config if it changed."""
+        try:
+            new_url = await _resolve_ha_camera_stream(self.hass, entity_id)
+            if not new_url:
+                return
+            if new_url == self._ha_camera_urls.get(camera_id):
+                return
+            _LOGGER.info(
+                "Stream URL changed for HA camera %s (%s); pushing updated config",
+                camera_id,
+                entity_id,
+            )
+            await self.async_push_config(prefetched_ha_urls={camera_id: new_url})
+        except asyncio.CancelledError:
+            raise
+        except (EngineConnectionError, EngineError) as err:
+            _LOGGER.warning("Failed to push refreshed stream URL for %s: %s", camera_id, err)
+        finally:
+            self._ha_camera_refresh_tasks.pop(camera_id, None)
+
+    def _persist_camera_enabled(self, camera_id: str, enabled: bool) -> None:
+        """Persist CONF_ENABLED into the camera ConfigSubentry without reloading."""
+        subentry = self.get_camera_subentries().get(camera_id)
+        if subentry is None or subentry.data.get(CONF_ENABLED) is enabled:
+            return
+        updated_data = {**subentry.data, CONF_ENABLED: enabled}
+        has_listener = bool(self.entry.update_listeners)
+        if has_listener:
+            suppress_next_reload(self.hass, self.entry_id)
+        try:
+            changed = self.hass.config_entries.async_update_subentry(
+                self.entry,
+                subentry,
+                data=updated_data,
+            )
+        except Exception:  # noqa: BLE001
+            if has_listener:
+                cancel_reload_suppression(self.hass, self.entry_id)
+            _LOGGER.debug(
+                "Could not persist enabled state for camera %s", camera_id, exc_info=True
+            )
+            return
+        if has_listener and not changed:
+            cancel_reload_suppression(self.hass, self.entry_id)
+
     async def async_set_camera_enabled(self, camera_id: str, enabled: bool) -> None:
-        """Toggle camera enabled state on engine and update local cache."""
+        """Toggle camera enabled state on engine, persist to subentry, and update local cache."""
         await self.client.set_camera_enabled(camera_id, enabled)
+        self._persist_camera_enabled(camera_id, enabled)
         state = self.get_camera_state(camera_id)
         state.enabled = enabled
         if not enabled:
@@ -319,7 +519,18 @@ class HaVisionHub:
             if isinstance(raw_cameras, dict):
                 for cam_id, cam_data in raw_cameras.items():
                     if isinstance(cam_data, dict):
-                        self.cameras[cam_id] = CameraState.from_dict(cam_id, cam_data)
+                        cam_state = CameraState.from_dict(cam_id, cam_data)
+                        self.cameras[cam_id] = cam_state
+                        last_face = cam_state.last_face
+                        if last_face is not None and last_face.known and last_face.person_id:
+                            existing = self.person_last_camera.get(last_face.person_id)
+                            if existing is None or last_face.ts >= float(existing.get("ts", 0.0)):
+                                self.person_last_camera[last_face.person_id] = {
+                                    "camera_id": cam_id,
+                                    "camera_name": self.get_camera_name(cam_id),
+                                    "ts": last_face.ts,
+                                    "confidence": last_face.confidence,
+                                }
             try:
                 await self.async_refresh_persons()
             except (EngineConnectionError, EngineError) as err:
@@ -411,6 +622,8 @@ class HaVisionHub:
             elif status in ("starting", "online"):
                 state.enabled = True
             async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+            if status in CAMERA_UNAVAILABLE_STATUSES:
+                self._maybe_schedule_ha_camera_refresh(camera_id)
             return
 
         if msg_type == "persons_changed":

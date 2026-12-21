@@ -13,7 +13,12 @@ from homeassistant.helpers.typing import ConfigType
 
 from .api import EngineClient, EngineConnectionError, EngineError
 from .const import CONF_API_KEY, DEFAULT_PORT, DOMAIN, PLATFORMS
-from .hub import HaVisionConfigEntry, HaVisionHub, HaVisionRuntimeData
+from .hub import (
+    HaVisionConfigEntry,
+    HaVisionHub,
+    HaVisionRuntimeData,
+    consume_reload_suppression,
+)
 from .intent import async_register_intents
 from .services import async_register_services
 
@@ -78,6 +83,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaVisionConfigEntry) -> 
 
 async def _async_update_listener(hass: HomeAssistant, entry: HaVisionConfigEntry) -> None:
     """Reload entry when options or camera subentries change."""
+    if consume_reload_suppression(hass, entry.entry_id):
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

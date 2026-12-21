@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from datetime import timedelta
 from http import HTTPStatus
+from pathlib import PurePosixPath
 from typing import Any, Literal, cast
 from urllib.parse import quote
 
-from aiohttp import web
-from homeassistant.components.http import HomeAssistantView
+from aiohttp import hdrs, web
+from homeassistant.components.http import (
+    KEY_AUTHENTICATED,
+    KEY_HASS_USER,
+    HomeAssistantView,
+)
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant
 
@@ -22,8 +27,17 @@ SAMPLE_UPLOAD_URL = "/api/ha_vision/upload/{entry_id}/{person_id}"
 VALID_IMAGE_KINDS: frozenset[str] = frozenset(
     {"face", "sample", "snapshot", "camera_person", "camera_face", "camera_snapshot"}
 )
+_ADMIN_ONLY_IMAGE_KINDS: frozenset[str] = frozenset({"face", "sample", "snapshot"})
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 _SIGNED_URL_TTL = timedelta(minutes=15)
+
+
+def extract_image_id(url: str, fallback_id: str) -> str:
+    """Extract an image ID from an engine image URL, falling back to item ID."""
+    if not url:
+        return fallback_id
+    stem = PurePosixPath(url.split("?", 1)[0]).stem
+    return stem or fallback_id
 
 
 def sign_image_url(hass: HomeAssistant, entry_id: str, kind: str, item_id: str) -> str:
@@ -50,7 +64,7 @@ class HaVisionImageView(HomeAssistantView):
 
     url = IMAGE_PROXY_URL
     name = "api:ha_vision:image"
-    requires_auth = True
+    requires_auth = False
 
     async def get(
         self,
@@ -60,11 +74,28 @@ class HaVisionImageView(HomeAssistantView):
         item_id: str,
     ) -> web.Response:
         """Fetch and stream a JPEG image from the HA Vision engine."""
+        if not request.get(KEY_AUTHENTICATED, False):
+            if hdrs.AUTHORIZATION in request.headers:
+                # Failed Bearer auth attempt — return 401 so ban middleware tracks it.
+                raise web.HTTPUnauthorized
+            # Missing or expired authSig on an <img> request — return 403 so HA's
+            # IP-ban middleware never counts benign expired signed URLs as bad logins.
+            raise web.HTTPForbidden
+
         if kind not in VALID_IMAGE_KINDS:
             return web.Response(
                 status=HTTPStatus.BAD_REQUEST,
                 text=f"Invalid image kind: {kind}",
             )
+
+        if kind in _ADMIN_ONLY_IMAGE_KINDS:
+            user = request.get(KEY_HASS_USER)
+            if (
+                user is not None
+                and not getattr(user, "is_admin", False)
+                and not getattr(user, "system_generated", False)
+            ):
+                raise web.HTTPForbidden
 
         hass: HomeAssistant = request.app["hass"]
         entry = _get_loaded_entry(hass, entry_id)
@@ -203,5 +234,6 @@ class HaVisionSampleUploadView(HomeAssistantView):
             )
 
         payload: dict[str, Any] = sample.to_dict()
-        payload["image_url"] = sign_image_url(hass, entry_id, "sample", sample.id)
+        sample_img_id = extract_image_id(sample.image_url, sample.id)
+        payload["image_url"] = sign_image_url(hass, entry_id, "sample", sample_img_id)
         return self.json(payload, status_code=HTTPStatus.OK)

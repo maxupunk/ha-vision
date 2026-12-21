@@ -10,7 +10,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import signal_persons_changed
+from .const import DOMAIN, signal_persons_changed
 from .entity import (
     HaVisionCameraEntity,
     HaVisionPersonEntity,
@@ -57,9 +57,9 @@ async def async_setup_entry(
 
         # Remove deleted persons from registry and state machine
         removed_ids = [pid for pid in tracked_persons if pid not in current_persons]
+        ent_reg = er.async_get(hass)
+        dev_reg = dr.async_get(hass)
         if removed_ids:
-            ent_reg = er.async_get(hass)
-            dev_reg = dr.async_get(hass)
             for person_id in removed_ids:
                 entity = tracked_persons.pop(person_id)
                 if entity.entity_id and ent_reg.async_get(entity.entity_id):
@@ -73,8 +73,33 @@ async def async_setup_entry(
                 if device is not None:
                     dev_reg.async_remove_device(device.id)
 
+        # Once persons have been successfully fetched from the engine, prune any
+        # orphaned person entities/devices left behind when a person was deleted
+        # while Home Assistant was stopped or reloading.
+        if hub.persons_synced:
+            entity_prefix = f"{entry.entry_id}_person_"
+            entity_suffix = "_last_camera"
+            for reg_entry in list(er.async_entries_for_config_entry(ent_reg, entry.entry_id)):
+                uid = reg_entry.unique_id
+                if (
+                    reg_entry.domain == "sensor"
+                    and uid.startswith(entity_prefix)
+                    and uid.endswith(entity_suffix)
+                ):
+                    pid = uid[len(entity_prefix) : -len(entity_suffix)]
+                    if pid and pid not in current_persons:
+                        ent_reg.async_remove(reg_entry.entity_id)
+
+            device_prefix = f"{entry.entry_id}_person_"
+            for device in list(dr.async_entries_for_config_entry(dev_reg, entry.entry_id)):
+                for dom, ident in device.identifiers:
+                    if dom == DOMAIN and ident.startswith(device_prefix):
+                        pid = ident[len(device_prefix) :]
+                        if pid and pid not in current_persons:
+                            dev_reg.async_remove_device(device.id)
+                        break
+
         # Keep device names in sync if a person was renamed
-        dev_reg = dr.async_get(hass)
         for person_id, person in current_persons.items():
             device = dev_reg.async_get_device_by_identifier(
                 person_device_identifier(entry.entry_id, person_id),
@@ -128,14 +153,37 @@ class HaVisionLastRecognizedFaceSensor(HaVisionCameraEntity, SensorEntity):
         super().__init__(entry, camera_id, camera_name)
         self._attr_unique_id = f"{entry.entry_id}_{camera_id}_last_recognized_face"
 
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to camera, connection, and person registry updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_persons_changed(self._entry.entry_id),
+                self._async_on_persons_changed,
+            )
+        )
+
+    @callback
+    def _async_on_persons_changed(self) -> None:
+        """Refresh displayed person name when persons are renamed or deleted."""
+        self.async_write_ha_state()
+
     @property
     def native_value(self) -> str | None:
         """Return recognized person name, 'unknown', or None if none yet."""
         last_face = self.camera_state.last_face
         if last_face is None:
             return None
-        if last_face.known and last_face.person:
-            return last_face.person
+        if last_face.known:
+            if last_face.person_id:
+                person = self._hub.persons.get(last_face.person_id)
+                if person is not None:
+                    return person.name
+                if self._hub.persons_synced:
+                    return "unknown"
+            if last_face.person:
+                return last_face.person
         return "unknown"
 
     @property

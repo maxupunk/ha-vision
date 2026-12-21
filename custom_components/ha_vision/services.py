@@ -24,11 +24,32 @@ ATTR_CAMERA = "camera"
 ATTR_PERSON = "person"
 ATTR_DURATION_S = "duration_s"
 
+_QUERY_FILLER_SLUGS: frozenset[str] = frozenset(
+    {
+        slugify(word)
+        for word in (
+            "camera",
+            "câmera",
+            "da",
+            "do",
+            "de",
+            "na",
+            "no",
+            "em",
+            "the",
+            "in",
+            "at",
+            "on",
+        )
+    }
+)
+_MIN_PARTIAL_TOKEN_LEN = 3
+
 SERVICE_IDENTIFY_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_CAMERA): cv.string,
         vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
-            vol.Coerce(float), vol.Range(min=0.5, max=30.0)
+            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
         ),
         vol.Optional("entity_id"): cv.entity_ids,
         vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
@@ -42,7 +63,7 @@ SERVICE_CAPTURE_SAMPLE_SCHEMA = vol.Schema(
         vol.Optional(ATTR_CAMERA): cv.string,
         vol.Required(ATTR_PERSON): cv.string,
         vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
-            vol.Coerce(float), vol.Range(min=0.5, max=30.0)
+            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
         ),
         vol.Optional("entity_id"): cv.entity_ids,
         vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
@@ -50,6 +71,27 @@ SERVICE_CAPTURE_SAMPLE_SCHEMA = vol.Schema(
     },
     extra=vol.ALLOW_EXTRA,
 )
+
+
+def _clean_query_slug(text: str) -> str:
+    """Slugify *text* and strip common pt-BR/en filler words."""
+    raw_slug = slugify(text)
+    if not raw_slug:
+        return ""
+    tokens = [tok for tok in raw_slug.split("_") if tok and tok not in _QUERY_FILLER_SLUGS]
+    return "_".join(tokens)
+
+
+def _matches_partial(query_clean: str, target_raw: str) -> bool:
+    """Check bidirectional substring match when both query and target are >= 3 chars."""
+    if len(query_clean) < _MIN_PARTIAL_TOKEN_LEN:
+        return False
+    for target in (slugify(target_raw), _clean_query_slug(target_raw)):
+        if len(target) >= _MIN_PARTIAL_TOKEN_LEN and (
+            query_clean in target or target in query_clean
+        ):
+            return True
+    return False
 
 
 def get_loaded_entries(hass: HomeAssistant) -> list[HaVisionConfigEntry]:
@@ -124,16 +166,17 @@ def resolve_camera(
                 if device and device.area_id == area_id:
                     return entry, camera_id, hub.get_camera_name(camera_id)
 
-    # 4. Text query matching camera_id, camera display name, or device area name
+    # 4. Text query matching camera_id, camera display name, or device area name/aliases
     if not camera_query:
         return None
 
     query_raw = camera_query.strip()
     query_cf = query_raw.casefold()
     query_slug = slugify(query_raw)
+    query_clean = _clean_query_slug(query_raw)
 
-    # Pass 4a: exact match on camera_id, camera_name, or slug
-    candidates: list[tuple[HaVisionConfigEntry, str, str, str | None]] = []
+    # Pass 4a: exact match on camera_id, camera_name, or slug (including filler-stripped slug)
+    candidates: list[tuple[HaVisionConfigEntry, str, str, list[str]]] = []
     for entry in entries:
         hub = entry.runtime_data.hub
         all_cam_ids = list(hub.get_camera_subentries().keys())
@@ -147,35 +190,55 @@ def resolve_camera(
                 camera_device_identifier(entry.entry_id, cam_id),
                 entry.entry_id,
             )
-            area_name: str | None = None
+            area_labels: list[str] = []
             if device and device.area_id:
                 area = area_reg.async_get_area(device.area_id)
                 if area:
-                    area_name = area.name
-            candidates.append((entry, cam_id, cam_name, area_name))
+                    if area.name:
+                        area_labels.append(area.name)
+                    for alias in sorted(area.aliases or ()):
+                        clean_alias = alias.strip()
+                        if clean_alias:
+                            area_labels.append(clean_alias)
+            candidates.append((entry, cam_id, cam_name, area_labels))
 
+            cam_slug = slugify(cam_name)
+            cam_clean = _clean_query_slug(cam_name)
             if (
                 cam_id.casefold() == query_cf
-                or cam_id == query_slug
+                or (query_slug and cam_id == query_slug)
                 or cam_name.casefold() == query_cf
-                or (query_slug and slugify(cam_name) == query_slug)
+                or (query_slug and cam_slug == query_slug)
+                or (
+                    len(query_clean) >= _MIN_PARTIAL_TOKEN_LEN
+                    and query_clean in (cam_id, cam_slug, cam_clean)
+                )
             ):
                 return entry, cam_id, cam_name
 
     # Pass 4b: exact match on HA Area name or alias
-    for entry, cam_id, cam_name, area_name in candidates:
-        if area_name and (
-            area_name.casefold() == query_cf or (query_slug and slugify(area_name) == query_slug)
-        ):
-            return entry, cam_id, cam_name
+    for entry, cam_id, cam_name, area_labels in candidates:
+        for label in area_labels:
+            label_slug = slugify(label)
+            label_clean = _clean_query_slug(label)
+            if (
+                label.casefold() == query_cf
+                or (query_slug and label_slug == query_slug)
+                or (
+                    len(query_clean) >= _MIN_PARTIAL_TOKEN_LEN
+                    and query_clean in (label_slug, label_clean)
+                )
+            ):
+                return entry, cam_id, cam_name
 
-    # Pass 4c: partial / prefix match (e.g., "recepcao" -> "recepcao_assistencia")
-    if query_slug:
-        for entry, cam_id, cam_name, area_name in candidates:
-            if query_slug in cam_id or query_slug in slugify(cam_name):
+    # Pass 4c: partial match after stripping pt-BR/en filler words (token len >= 3, bidirectional)
+    if len(query_clean) >= _MIN_PARTIAL_TOKEN_LEN:
+        for entry, cam_id, cam_name, area_labels in candidates:
+            if _matches_partial(query_clean, cam_id) or _matches_partial(query_clean, cam_name):
                 return entry, cam_id, cam_name
-            if area_name and query_slug in slugify(area_name):
-                return entry, cam_id, cam_name
+            for label in area_labels:
+                if _matches_partial(query_clean, label):
+                    return entry, cam_id, cam_name
 
     return None
 
