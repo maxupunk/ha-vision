@@ -22,7 +22,8 @@ async def _create_mock_engine_app(
     state: dict[str, Any] = {
         "last_headers": {},
         "last_body": None,
-        "ws_query_key": None,
+        "ws_headers": {},
+        "ws_query": {},
     }
 
     def _check_auth(request: web.Request) -> web.Response | None:
@@ -219,7 +220,8 @@ async def _create_mock_engine_app(
         return web.json_response({"detail": "Internal failure"}, status=500)
 
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
-        state["ws_query_key"] = request.query.get("api_key")
+        state["ws_headers"] = dict(request.headers)
+        state["ws_query"] = dict(request.query)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await ws.send_json({"type": "snapshot", "cameras": {}})
@@ -333,7 +335,8 @@ async def test_engine_client_rest_and_ws(socket_enabled: Any, aiohttp_client: An
         {"type": "snapshot", "cameras": {}},
         {"type": "faces_changed"},
     ]
-    assert state["ws_query_key"] == "secret-key"
+    assert state["ws_headers"].get("X-Api-Key") == "secret-key"
+    assert "api_key" not in state["ws_query"]
 
     # Wrong API key raises EngineError(401)
     bad_client = EngineClient(

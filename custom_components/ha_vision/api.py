@@ -389,14 +389,10 @@ class EngineClient:
 
     async def ws_messages(self) -> AsyncIterator[dict[str, Any]]:
         """Yield JSON messages pushed by the engine WebSocket stream."""
-        params: dict[str, str] = {}
-        if self._api_key:
-            params["api_key"] = self._api_key
         try:
             async with self._session.ws_connect(
                 self.ws_url,
                 headers=self._headers(),
-                params=params or None,
                 heartbeat=30.0,
             ) as ws:
                 async for msg in ws:

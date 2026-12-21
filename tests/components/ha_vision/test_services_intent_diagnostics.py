@@ -15,6 +15,7 @@ from custom_components.ha_vision.const import (
 )
 from custom_components.ha_vision.diagnostics import async_get_config_entry_diagnostics
 from custom_components.ha_vision.entity import camera_device_identifier
+from custom_components.ha_vision.intent import async_setup_intents
 from custom_components.ha_vision.models import IdentifyResult
 
 from .conftest import (
@@ -32,6 +33,10 @@ async def test_services_identify_and_capture_sample(hass: HomeAssistant) -> None
         subentries=[make_rtsp_camera_subentry("Recepção", "recepcao_assistencia")]
     )
     await setup_integration(hass, entry, fake_client)
+
+    # Verify HA intent-platform auto-discovery hook exists and is idempotent
+    await async_setup_intents(hass)
+    await async_setup_intents(hass)
 
     # Identify by camera name
     resp = await hass.services.async_call(
@@ -97,6 +102,10 @@ async def test_assist_intent_pt_br_en_and_area_matching(hass: HomeAssistant) -> 
         subentries=[make_rtsp_camera_subentry("Recepção", "recepcao_assistencia")]
     )
     await setup_integration(hass, entry, fake_client)
+
+    # Verify HA intent-platform auto-discovery hook exists and is idempotent
+    await async_setup_intents(hass)
+    await async_setup_intents(hass)
 
     # Assign camera device to HA Area "Entrada"
     area_reg = ar.async_get(hass)

@@ -136,3 +136,8 @@ def async_register_intents(hass: HomeAssistant) -> None:
         return
     intent.async_register(hass, HaVisionWhoIsThereIntentHandler())
     hass.data[_DATA_INTENT_REGISTERED] = True
+
+
+async def async_setup_intents(hass: HomeAssistant) -> None:
+    """Set up HA Vision intents when discovered by Home Assistant's intent component."""
+    async_register_intents(hass)
