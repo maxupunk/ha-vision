@@ -1,0 +1,313 @@
+"""Integration-style unit tests for VisionEngine using fake backends and synthetic frames."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from ha_vision_engine.contracts import (
+    CameraConfig,
+    FaceValidationError,
+    VisionSettings,
+    select_single_face,
+)
+from ha_vision_engine.vision.engine import VisionEngine
+from ha_vision_engine.vision.geometry import encode_jpeg
+from ha_vision_engine.vision.protocols import FaceDetection, PersonDetection
+from ha_vision_engine.vision.recognition import FaceIndex
+from tests.vision.fakes import (
+    FakeFaceDetector,
+    FakeFaceEmbedder,
+    FakeFrameReaderFactory,
+    FakePersonDetector,
+    RecordingEvents,
+    make_sharp_face_image,
+    make_unit_embedding,
+)
+
+
+def _wait_until(predicate, timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_engine_dual_stream_occupancy_and_best_shot_recognition() -> None:
+    maxuel_emb = make_unit_embedding(77)
+    index = FaceIndex(threshold=0.45)
+    index.rebuild({"maxuel": [maxuel_emb]})
+
+    sharp_img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    blur_img, _, _ = make_sharp_face_image(face_center=(160, 120), face_size=120, blur_ksize=21)
+
+    person_det = FakePersonDetector(
+        lambda frame, conf: [PersonDetection(bbox=(10, 10, 200, 220), confidence=0.91)]
+    )
+    face_det = FakeFaceDetector(
+        lambda frame, thresh: [FaceDetection(bbox=bbox, score=0.95, landmarks=lm)]
+    )
+    face_emb = FakeFaceEmbedder(default_embedding=maxuel_emb)
+
+    detect_url = "rtsp://10.0.0.10:554/sub"
+    record_url = "rtsp://10.0.0.10:554/main"
+
+    # Substream pushes 3 frames (min_frames_on=2 -> turns occupancy ON on frame 1)
+    # Main stream pushes 1 blurry frame then 3 sharp still frames over 0.5s (window=0.3s)
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            detect_url: [(blur_img, 10.0), (sharp_img, 10.3), (sharp_img, 10.6)],
+            record_url: [
+                (blur_img, 10.3),
+                (sharp_img, 10.4),
+                (sharp_img, 10.5),
+                (sharp_img, 10.8),
+            ],
+        }
+    )
+    events = RecordingEvents()
+    settings = VisionSettings(best_shot_window_s=0.3, recognition_cooldown_s=30.0)
+    engine = VisionEngine(
+        settings=settings,
+        events=events,
+        matcher=index,
+        person_detector=person_det,
+        face_detector=face_det,
+        face_embedder=face_emb,
+        reader_factory=factory,
+    )
+
+    try:
+        cam = CameraConfig(
+            id="laboratorio",
+            name="Laboratório",
+            detect_url=detect_url,
+            record_url=record_url,
+            fps=3.0,
+            face_fps=5.0,
+            min_frames_on=2,
+            off_delay_s=10.0,
+        )
+        engine.apply_cameras([cam])
+
+        assert _wait_until(lambda: len(events.best_faces) >= 1, timeout_s=3.0)
+        assert any(s.occupancy is True and s.person_count == 1 for s in events.states)
+        assert len(events.person_detected) >= 1
+        assert len(factory.readers_by_url.get(record_url, [])) == 1
+
+        shot, match = events.best_faces[0]
+        assert shot.camera_id == "laboratorio"
+        assert shot.quality.passed is True
+        assert shot.crop_jpeg.startswith(b"\xff\xd8")
+        assert shot.snapshot_jpeg.startswith(b"\xff\xd8")
+        assert shot.embedding.shape == (512,)
+        assert match.person_id == "maxuel"
+        assert match.score == pytest.approx(1.0, abs=1e-4)
+
+        health = engine.health()
+        assert health["models_loaded"] is True
+        assert health["cameras_count"] == 1
+        assert health["cameras"]["laboratorio"]["status"] == "online"
+
+        # Disabling camera stops streams, resets occupancy to OFF, and reports disabled
+        engine.set_enabled("laboratorio", False)
+        assert _wait_until(
+            lambda: any(st.status == "disabled" for st in events.statuses), timeout_s=2.0
+        )
+        assert events.states[-1].occupancy is False
+    finally:
+        engine.stop()
+
+
+def test_engine_identify_works_even_when_camera_is_disabled() -> None:
+    debora_emb = make_unit_embedding(88)
+    index = FaceIndex(threshold=0.45)
+    index.rebuild({"debora": [debora_emb]})
+
+    sharp_img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    record_url = "rtsp://10.0.0.10:554/main_door"
+    detect_url = "rtsp://10.0.0.10:554/sub_door"
+
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            record_url: [(sharp_img, 1.0), (sharp_img, 1.2)],
+        }
+    )
+    events = RecordingEvents()
+    engine = VisionEngine(
+        settings=VisionSettings(best_shot_window_s=0.15),
+        events=events,
+        matcher=index,
+        person_detector=FakePersonDetector(),
+        face_detector=FakeFaceDetector(
+            lambda frame, thresh: [FaceDetection(bbox=bbox, score=0.95, landmarks=lm)]
+        ),
+        face_embedder=FakeFaceEmbedder(default_embedding=debora_emb),
+        reader_factory=factory,
+    )
+
+    try:
+        engine.apply_cameras(
+            [
+                CameraConfig(
+                    id="entrada",
+                    name="Entrada",
+                    detect_url=detect_url,
+                    record_url=record_url,
+                    enabled=False,
+                )
+            ]
+        )
+        # No detect stream started since camera is disabled
+        assert detect_url not in factory.readers_by_url
+
+        # identify() burst-reads record_url even while camera is disabled
+        results = engine.identify("entrada", duration_s=0.25)
+        assert len(results) == 1
+        shot, match = results[0]
+        assert shot.camera_id == "entrada"
+        assert shot.quality.passed is True
+        assert match.person_id == "debora"
+        assert match.score == pytest.approx(1.0, abs=1e-4)
+        # Temporary reader was cleanly stopped
+        assert factory.readers_by_url[record_url][0].stopped_count == 1
+    finally:
+        engine.stop()
+
+
+def test_engine_analyze_image_static_quality_and_rejection_reasons() -> None:
+    emb = make_unit_embedding(5)
+    sharp_img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    blur_img, _, _ = make_sharp_face_image(face_center=(160, 120), face_size=120, blur_ksize=21)
+
+    current_detections: list[FaceDetection] = []
+    engine = VisionEngine(
+        settings=VisionSettings(),
+        events=RecordingEvents(),
+        matcher=FaceIndex(),
+        person_detector=FakePersonDetector(),
+        face_detector=FakeFaceDetector(lambda frame, thresh: list(current_detections)),
+        face_embedder=FakeFaceEmbedder(default_embedding=emb),
+        reader_factory=FakeFrameReaderFactory(),
+    )
+
+    try:
+        # 1. Valid sharp frontal face
+        current_detections[:] = [FaceDetection(bbox=bbox, score=0.94, landmarks=lm)]
+        shots = engine.analyze_image(encode_jpeg(sharp_img))
+        assert len(shots) == 1
+        chosen = select_single_face(shots)
+        assert chosen.quality.passed is True
+        assert chosen.quality.motion == 0.0
+        assert chosen.embedding.shape == (512,)
+
+        # 2. Blurry photo -> reason == "blurry"
+        shots_blur = engine.analyze_image(encode_jpeg(blur_img))
+        assert len(shots_blur) == 1
+        assert shots_blur[0].quality.passed is False
+        with pytest.raises(FaceValidationError) as exc_blur:
+            select_single_face(shots_blur)
+        assert exc_blur.value.reason == "blurry"
+
+        # 3. No face -> reason == "no_face"
+        current_detections.clear()
+        shots_none = engine.analyze_image(encode_jpeg(sharp_img))
+        assert shots_none == []
+        with pytest.raises(FaceValidationError) as exc_none:
+            select_single_face(shots_none)
+        assert exc_none.value.reason == "no_face"
+
+        # 4. Multiple faces -> reason == "multiple_faces"
+        current_detections[:] = [
+            FaceDetection(bbox=bbox, score=0.95, landmarks=lm),
+            FaceDetection(bbox=bbox, score=0.91, landmarks=lm),
+        ]
+        shots_multi = engine.analyze_image(encode_jpeg(sharp_img))
+        with pytest.raises(FaceValidationError) as exc_multi:
+            select_single_face(shots_multi)
+        assert exc_multi.value.reason == "multiple_faces"
+
+        # 5. Corrupt image bytes -> empty list -> no_face
+        assert engine.analyze_image(b"not-a-jpeg") == []
+    finally:
+        engine.stop()
+
+
+def test_engine_update_settings_propagates_recognition_threshold() -> None:
+    index = FaceIndex(threshold=0.45)
+    engine = VisionEngine(
+        settings=VisionSettings(recognition_threshold=0.45),
+        events=RecordingEvents(),
+        matcher=index,
+        person_detector=FakePersonDetector(),
+        face_detector=FakeFaceDetector(),
+        face_embedder=FakeFaceEmbedder(),
+        reader_factory=FakeFrameReaderFactory(),
+    )
+    try:
+        engine.update_settings(VisionSettings(recognition_threshold=0.62))
+        assert index.threshold == pytest.approx(0.62)
+    finally:
+        engine.stop()
+
+
+def test_engine_serializes_inference_and_reconciles_cameras() -> None:
+    import threading
+
+    active_infer = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+
+    def slow_person_detect(frame, conf):
+        nonlocal active_infer, max_concurrent
+        with guard:
+            active_infer += 1
+            max_concurrent = max(max_concurrent, active_infer)
+        time.sleep(0.02)
+        with guard:
+            active_infer -= 1
+        return []
+
+    img, _, _ = make_sharp_face_image()
+    img2, _, _ = make_sharp_face_image(face_center=(120, 100), seed=99)
+    url1 = "rtsp://10.0.0.10:554/cam1"
+    url2 = "rtsp://10.0.0.10:554/cam2"
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            url1: [(img, 1.0), (img2, 1.3)],
+            url2: [(img, 1.0), (img2, 1.3)],
+        }
+    )
+    person_det = FakePersonDetector(slow_person_detect)
+    engine = VisionEngine(
+        settings=VisionSettings(),
+        events=RecordingEvents(),
+        matcher=FaceIndex(),
+        person_detector=person_det,
+        face_detector=FakeFaceDetector(),
+        face_embedder=FakeFaceEmbedder(),
+        reader_factory=factory,
+    )
+
+    try:
+        cam1 = CameraConfig(id="cam1", name="Cam 1", detect_url=url1)
+        cam2 = CameraConfig(id="cam2", name="Cam 2", detect_url=url2)
+        engine.apply_cameras([cam1, cam2])
+
+        assert _wait_until(lambda: person_det.calls >= 4, timeout_s=3.0)
+        assert max_concurrent == 1
+
+        # In-place threshold update does NOT recreate reader
+        cam1_updated = CameraConfig(id="cam1", name="Cam 1", detect_url=url1, person_confidence=0.7)
+        engine.apply_cameras([cam1_updated, cam2])
+        assert len(factory.readers_by_url[url1]) == 1
+
+        # Removing cam2 stops cam2's reader
+        engine.apply_cameras([cam1_updated])
+        assert factory.readers_by_url[url2][0].stopped_count == 1
+        assert engine.health()["cameras_count"] == 1
+    finally:
+        engine.stop()
