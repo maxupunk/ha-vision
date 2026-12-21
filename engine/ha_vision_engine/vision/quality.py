@@ -19,6 +19,11 @@ _DENOISE_SIGMA = 0.6
 _EYE_TENENGRAD_SCALE = 35.0
 _FORESHORTEN_RATIO = 0.60
 _FORESHORTEN_OFFSET = 0.25
+_MIN_MOUTH_EYE_RATIO = 0.45
+_MAX_MOUTH_EYE_RATIO = 1.55
+_MIN_BBOX_ASPECT = 0.50
+_MAX_BBOX_ASPECT = 1.60
+_LANDMARK_BBOX_MARGIN = 0.15
 
 
 def to_grayscale(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
@@ -131,6 +136,75 @@ def compute_pose(landmarks: NDArray[np.float32]) -> tuple[float, float]:
     return yaw, roll
 
 
+def check_landmark_geometry(
+    bbox: tuple[int, int, int, int],
+    landmarks: NDArray[np.float32],
+) -> bool:
+    """Validate anatomical 5-landmark geometry to reject non-face false positives.
+
+    Checks:
+    1. Valid bbox aspect ratio in ``[0.50, 1.60]`` and all 5 landmarks contained
+       within the face bbox (allowing 15% margin).
+    2. Upright landmark ordering (roll-compensated): ``right_eye_x > left_eye_x``,
+       ``right_mouth_x > left_mouth_x``, and ``eyes_mid_y < nose_y < mouth_mid_y``.
+    3. Mouth-to-eye proportion: ``0.45 <= mouth_width / inter_eye <= 1.55``.
+    """
+    pts = np.asarray(landmarks, dtype=np.float32)
+    if pts.shape != (5, 2) or not bool(np.all(np.isfinite(pts))):
+        return False
+
+    x1, y1, x2, y2 = bbox
+    bw = float(x2 - x1)
+    bh = float(y2 - y1)
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+
+    aspect = bw / bh
+    if aspect < _MIN_BBOX_ASPECT or aspect > _MAX_BBOX_ASPECT:
+        return False
+
+    mx = _LANDMARK_BBOX_MARGIN * bw
+    my = _LANDMARK_BBOX_MARGIN * bh
+    if (
+        bool(np.any(pts[:, 0] < (x1 - mx)))
+        or bool(np.any(pts[:, 0] > (x2 + mx)))
+        or bool(np.any(pts[:, 1] < (y1 - my)))
+        or bool(np.any(pts[:, 1] > (y2 + my)))
+    ):
+        return False
+
+    left_eye, right_eye, nose, left_mouth, right_mouth = pts
+    dx = float(right_eye[0] - left_eye[0])
+    dy = float(right_eye[1] - left_eye[1])
+    if dx <= 0.0:
+        return False
+    inter_eye = math.hypot(dx, dy)
+    if inter_eye <= 1e-6:
+        return False
+
+    # Project into roll-compensated upright coordinates (u = eye axis, v = downward axis)
+    ux, uy = dx / inter_eye, dy / inter_eye
+    vx, vy = -uy, ux
+    eyes_mid_x = 0.5 * (float(left_eye[0]) + float(right_eye[0]))
+    eyes_mid_y = 0.5 * (float(left_eye[1]) + float(right_eye[1]))
+
+    lm_ux = (float(left_mouth[0]) - eyes_mid_x) * ux + (float(left_mouth[1]) - eyes_mid_y) * uy
+    rm_ux = (float(right_mouth[0]) - eyes_mid_x) * ux + (float(right_mouth[1]) - eyes_mid_y) * uy
+    if rm_ux <= lm_ux:
+        return False
+
+    nose_uy = (float(nose[0]) - eyes_mid_x) * vx + (float(nose[1]) - eyes_mid_y) * vy
+    mouth_mid_x = 0.5 * (float(left_mouth[0]) + float(right_mouth[0]))
+    mouth_mid_y = 0.5 * (float(left_mouth[1]) + float(right_mouth[1]))
+    mouth_uy = (mouth_mid_x - eyes_mid_x) * vx + (mouth_mid_y - eyes_mid_y) * vy
+    if not (0.0 < nose_uy < mouth_uy):
+        return False
+
+    mouth_width = float(np.linalg.norm(right_mouth - left_mouth))
+    mouth_ratio = mouth_width / inter_eye
+    return _MIN_MOUTH_EYE_RATIO <= mouth_ratio <= _MAX_MOUTH_EYE_RATIO
+
+
 def compute_face_motion(
     landmarks: NDArray[np.float32],
     prev_landmarks: NDArray[np.float32],
@@ -219,6 +293,7 @@ def evaluate_face_quality(
     aligned_gray = to_grayscale(aligned_bgr)
     sharpness = compute_sharpness(aligned_gray)
     yaw, pitch, roll = compute_pose_3d(landmarks)
+    geometry_ok = check_landmark_geometry(bbox, landmarks)
 
     has_prev = prev_landmarks is not None and prev_aligned_gray is not None
     if static:
@@ -234,7 +309,12 @@ def evaluate_face_quality(
         reasons.append("too_small")
     if sharpness < settings.min_sharpness:
         reasons.append("blurry")
-    if yaw > settings.max_yaw or pitch > settings.max_pitch or roll > settings.max_roll_deg:
+    if (
+        not geometry_ok
+        or yaw > settings.max_yaw
+        or pitch > settings.max_pitch
+        or roll > settings.max_roll_deg
+    ):
         reasons.append("not_frontal")
     if det_score < settings.min_det_score:
         reasons.append("low_confidence")

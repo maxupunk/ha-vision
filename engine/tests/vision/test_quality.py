@@ -14,6 +14,7 @@ from ha_vision_engine.contracts import (
 )
 from ha_vision_engine.vision.geometry import align_face
 from ha_vision_engine.vision.quality import (
+    check_landmark_geometry,
     compute_eye_tenengrad,
     compute_pose,
     compute_pose_3d,
@@ -206,6 +207,95 @@ def test_looking_down_high_pitch_and_foreshortening_fail_not_frontal() -> None:
     assert q_short.passed is False
     assert "not_frontal" in q_short.reasons
     assert q_short.pitch > settings.max_pitch
+
+
+def test_implausible_landmark_geometry_rejected_as_not_frontal() -> None:
+    settings = VisionSettings()
+    img, bbox, landmarks = make_sharp_face_image(face_size=120)
+    aligned = align_face(img, landmarks)
+    assert check_landmark_geometry(bbox, landmarks) is True
+
+    # 1. Inverted nose/mouth (nose below mouth — typical back-of-head/bag false positive)
+    inverted = landmarks.copy()
+    inverted[2, 1] = float(landmarks[3, 1]) + 10.0
+    assert check_landmark_geometry(bbox, inverted) is False
+    q_inv = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=inverted,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_inv.passed is False
+    assert "not_frontal" in q_inv.reasons
+
+    # 2. Swapped left/right mouth corners (right_mouth_x <= left_mouth_x)
+    swapped_mouth = landmarks.copy()
+    swapped_mouth[3], swapped_mouth[4] = landmarks[4].copy(), landmarks[3].copy()
+    assert check_landmark_geometry(bbox, swapped_mouth) is False
+    q_swapped = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=swapped_mouth,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_swapped.passed is False
+    assert "not_frontal" in q_swapped.reasons
+
+    # 3. Tiny mouth-to-eye ratio (< 0.45) and giant mouth-to-eye ratio (> 1.55)
+    inter_eye = float(np.linalg.norm(landmarks[1] - landmarks[0]))
+    mouth_cx = 0.5 * (float(landmarks[3, 0]) + float(landmarks[4, 0]))
+    tiny_mouth = landmarks.copy()
+    tiny_mouth[3, 0] = mouth_cx - 0.10 * inter_eye
+    tiny_mouth[4, 0] = mouth_cx + 0.10 * inter_eye
+    assert check_landmark_geometry(bbox, tiny_mouth) is False
+    q_tiny = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=tiny_mouth,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_tiny.passed is False
+    assert "not_frontal" in q_tiny.reasons
+
+    giant_mouth = landmarks.copy()
+    giant_mouth[3, 0] = mouth_cx - 0.90 * inter_eye
+    giant_mouth[4, 0] = mouth_cx + 0.90 * inter_eye
+    assert check_landmark_geometry(bbox, giant_mouth) is False
+    q_giant = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=giant_mouth,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_giant.passed is False
+    assert "not_frontal" in q_giant.reasons
+
+    # 4. Landmark far outside bbox (> 15% margin)
+    outside = landmarks.copy()
+    outside[2, 0] = float(bbox[2]) + 40.0
+    assert check_landmark_geometry(bbox, outside) is False
+
+    # 5. Implausible bbox aspect ratio (too wide/flat > 1.60)
+    wide_bbox = (60, 80, 260, 180)  # 200x100 -> aspect 2.0
+    assert check_landmark_geometry(wide_bbox, landmarks) is False
+    q_wide = evaluate_face_quality(
+        bbox=wide_bbox,
+        det_score=0.95,
+        landmarks=landmarks,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_wide.passed is False
+    assert "not_frontal" in q_wide.reasons
 
 
 def test_blurry_face_is_rejected_with_blurry_reason() -> None:
