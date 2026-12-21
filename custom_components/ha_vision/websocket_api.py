@@ -1,0 +1,762 @@
+"""WebSocket API commands for the native HA Vision sidebar panel."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import PurePosixPath
+from typing import Any, cast
+
+from homeassistant.components import websocket_api
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+import voluptuous as vol
+
+from .api import EngineConnectionError, EngineError
+from .const import (
+    DOMAIN,
+    signal_camera_state,
+    signal_connection_changed,
+    signal_faces_changed,
+    signal_persons_changed,
+)
+from .http import sign_image_url
+from .hub import HaVisionConfigEntry
+from .models import CameraState, VisionSettings
+
+
+def async_register_commands(hass: HomeAssistant) -> None:
+    """Register all HA Vision WebSocket API commands."""
+    for command in (
+        ws_info,
+        ws_persons_list,
+        ws_persons_create,
+        ws_persons_update,
+        ws_persons_delete,
+        ws_samples_list,
+        ws_samples_delete,
+        ws_faces_list,
+        ws_faces_assign,
+        ws_faces_discard,
+        ws_faces_bulk_discard,
+        ws_faces_delete,
+        ws_cameras_set_enabled,
+        ws_cameras_identify,
+        ws_cameras_capture_sample,
+        ws_subscribe,
+    ):
+        websocket_api.async_register_command(hass, command)
+
+
+def _resolve_entry(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> HaVisionConfigEntry | None:
+    """Resolve the target HA Vision config entry or send a WS error."""
+    entry_id: str | None = msg.get("entry_id")
+    if entry_id:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None or entry.domain != DOMAIN or getattr(entry, "runtime_data", None) is None:
+            connection.send_error(
+                msg["id"],
+                "not_found",
+                f"HA Vision entry '{entry_id}' is not loaded",
+            )
+            return None
+        return cast(HaVisionConfigEntry, entry)
+
+    entries = hass.config_entries.async_entries(DOMAIN)
+    loaded = [
+        e
+        for e in entries
+        if e.state is ConfigEntryState.LOADED and getattr(e, "runtime_data", None) is not None
+    ]
+    if loaded:
+        return cast(HaVisionConfigEntry, loaded[0])
+
+    with_runtime = [e for e in entries if getattr(e, "runtime_data", None) is not None]
+    if with_runtime:
+        return cast(HaVisionConfigEntry, with_runtime[0])
+
+    connection.send_error(
+        msg["id"],
+        "not_found",
+        "No loaded HA Vision config entry found",
+    )
+    return None
+
+
+def _send_engine_error(
+    connection: websocket_api.ActiveConnection,
+    msg_id: int,
+    err: EngineError | EngineConnectionError,
+) -> None:
+    """Map an engine exception to a structured Home Assistant WS error."""
+    if isinstance(err, EngineError):
+        code = err.reason or f"http_{err.status}"
+        connection.send_error(msg_id, code, err.message)
+        return
+    connection.send_error(msg_id, "engine_unavailable", str(err))
+
+
+def _extract_image_id(url: str, fallback_id: str) -> str:
+    """Extract an image ID from an engine image URL, falling back to item ID."""
+    if not url:
+        return fallback_id
+    stem = PurePosixPath(url.split("?", 1)[0]).stem
+    return stem or fallback_id
+
+
+def _serialize_camera(
+    hass: HomeAssistant,
+    entry_id: str,
+    camera_id: str,
+    camera_name: str,
+    state: CameraState,
+) -> dict[str, Any]:
+    """Serialize a camera state with signed latest-image URLs."""
+    return {
+        "id": camera_id,
+        "name": camera_name,
+        "enabled": state.enabled,
+        "occupancy": state.occupancy,
+        "person_count": state.person_count,
+        "status": state.status,
+        "error": state.error,
+        "last_face": state.last_face.to_dict() if state.last_face else None,
+        "last_person_ts": state.last_person_ts,
+        "last_state_ts": state.last_state_ts,
+        "last_person_url": sign_image_url(hass, entry_id, "camera_person", camera_id),
+        "last_face_url": sign_image_url(hass, entry_id, "camera_face", camera_id),
+    }
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/info",
+        vol.Optional("entry_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_info(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return high-level status, cameras, persons, HA persons, health, and settings."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    hub = entry.runtime_data.hub
+    client = entry.runtime_data.client
+
+    health: dict[str, Any] | None = None
+    settings: dict[str, Any] = VisionSettings.from_dict(dict(entry.options)).to_dict()
+
+    try:
+        health = await client.health()
+    except (EngineConnectionError, EngineError):
+        health = None
+
+    try:
+        engine_cfg = await client.get_config()
+        settings = engine_cfg.settings.to_dict()
+    except (EngineConnectionError, EngineError):
+        pass
+
+    try:
+        persons = await hub.async_refresh_persons()
+    except (EngineConnectionError, EngineError):
+        persons = list(hub.persons.values())
+
+    camera_ids: list[str] = list(dict.fromkeys([*hub.get_camera_subentries(), *hub.cameras]))
+    cameras = [
+        _serialize_camera(
+            hass,
+            entry.entry_id,
+            cam_id,
+            hub.get_camera_name(cam_id),
+            hub.get_camera_state(cam_id),
+        )
+        for cam_id in camera_ids
+    ]
+
+    ha_persons = sorted(
+        (
+            {
+                "entity_id": state.entity_id,
+                "name": state.name or state.entity_id,
+            }
+            for state in hass.states.async_all("person")
+        ),
+        key=lambda item: item["name"].casefold(),
+    )
+
+    connection.send_result(
+        msg["id"],
+        {
+            "entry_id": entry.entry_id,
+            "connected": hub.connected,
+            "health": health,
+            "settings": settings,
+            "cameras": cameras,
+            "persons": [person.to_dict() for person in persons],
+            "ha_persons": ha_persons,
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/persons/list",
+        vol.Optional("entry_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_persons_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """List all registered persons from the engine."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        persons = await entry.runtime_data.hub.async_refresh_persons()
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(
+        msg["id"],
+        {"persons": [person.to_dict() for person in persons]},
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/persons/create",
+        vol.Optional("entry_id"): str,
+        vol.Required("name"): str,
+        vol.Optional("person_entity_id"): vol.Any(str, None),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_persons_create(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Create a new person in the engine."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        person = await entry.runtime_data.client.create_person(
+            msg["name"],
+            person_entity_id=msg.get("person_entity_id"),
+        )
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], person.to_dict())
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/persons/update",
+        vol.Optional("entry_id"): str,
+        vol.Required("person_id"): str,
+        vol.Optional("name"): str,
+        vol.Optional("person_entity_id"): vol.Any(str, None),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_persons_update(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Update a person's name and/or linked Home Assistant person entity."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    kwargs: dict[str, Any] = {}
+    if "name" in msg:
+        kwargs["name"] = msg["name"]
+    if "person_entity_id" in msg:
+        kwargs["person_entity_id"] = msg["person_entity_id"]
+
+    try:
+        person = await entry.runtime_data.client.update_person(msg["person_id"], **kwargs)
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], person.to_dict())
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/persons/delete",
+        vol.Optional("entry_id"): str,
+        vol.Required("person_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_persons_delete(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Delete a person and all of their face samples."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        await entry.runtime_data.client.delete_person(msg["person_id"])
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], {"deleted": True, "person_id": msg["person_id"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/samples/list",
+        vol.Optional("entry_id"): str,
+        vol.Required("person_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_samples_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """List training samples for a person with signed image URLs."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        samples = await entry.runtime_data.client.list_samples(msg["person_id"])
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    serialized: list[dict[str, Any]] = []
+    for sample in samples:
+        item = sample.to_dict()
+        sample_img_id = _extract_image_id(sample.image_url, sample.id)
+        item["image_url"] = sign_image_url(hass, entry.entry_id, "sample", sample_img_id)
+        serialized.append(item)
+
+    connection.send_result(msg["id"], {"samples": serialized})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/samples/delete",
+        vol.Optional("entry_id"): str,
+        vol.Required("sample_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_samples_delete(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Delete a single face training sample."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        await entry.runtime_data.client.delete_sample(msg["sample_id"])
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], {"deleted": True, "sample_id": msg["sample_id"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/faces/list",
+        vol.Optional("entry_id"): str,
+        vol.Optional("status", default="pending"): str,
+        vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=200)),
+        vol.Optional("offset", default=0): vol.All(vol.Coerce(int), vol.Range(min=0)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_faces_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """List faces from the review queue with signed face and snapshot URLs."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        page = await entry.runtime_data.client.list_faces(
+            status=msg["status"],
+            limit=msg["limit"],
+            offset=msg["offset"],
+        )
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    items: list[dict[str, Any]] = []
+    for face in page.items:
+        item = face.to_dict()
+        face_img_id = _extract_image_id(face.image_url, face.id)
+        item["image_url"] = sign_image_url(hass, entry.entry_id, "face", face_img_id)
+        if face.snapshot_url:
+            snap_img_id = _extract_image_id(face.snapshot_url, face.id)
+            item["snapshot_url"] = sign_image_url(hass, entry.entry_id, "snapshot", snap_img_id)
+        else:
+            item["snapshot_url"] = ""
+        items.append(item)
+
+    connection.send_result(msg["id"], {"items": items, "total": page.total})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/faces/assign",
+        vol.Optional("entry_id"): str,
+        vol.Required("face_id"): str,
+        vol.Optional("person_id"): vol.Any(str, None),
+        vol.Optional("new_person_name"): vol.Any(str, None),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_faces_assign(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Assign a review face to an existing person or create a new person."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    person_id: str | None = msg.get("person_id") or None
+    new_person_name: str | None = msg.get("new_person_name") or None
+    if not person_id and not new_person_name:
+        connection.send_error(
+            msg["id"],
+            "invalid_format",
+            "Either person_id or new_person_name must be provided",
+        )
+        return
+
+    try:
+        result = await entry.runtime_data.client.assign_face(
+            msg["face_id"],
+            person_id=person_id,
+            new_person_name=new_person_name,
+        )
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/faces/discard",
+        vol.Optional("entry_id"): str,
+        vol.Required("face_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_faces_discard(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Mark a review face as discarded."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        await entry.runtime_data.client.discard_face(msg["face_id"])
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], {"discarded": True, "face_id": msg["face_id"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/faces/bulk_discard",
+        vol.Optional("entry_id"): str,
+        vol.Required("face_ids"): [str],
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_faces_bulk_discard(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Discard multiple review faces in one call."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    client = entry.runtime_data.client
+    discarded: list[str] = []
+    failed: list[dict[str, str]] = []
+
+    for face_id in msg["face_ids"]:
+        try:
+            await client.discard_face(face_id)
+            discarded.append(face_id)
+        except (EngineConnectionError, EngineError) as err:
+            failed.append({"face_id": face_id, "error": str(err)})
+
+    connection.send_result(msg["id"], {"discarded": discarded, "failed": failed})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/faces/delete",
+        vol.Optional("entry_id"): str,
+        vol.Required("face_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_faces_delete(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Permanently delete a face from the review queue."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        await entry.runtime_data.client.delete_face(msg["face_id"])
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(msg["id"], {"deleted": True, "face_id": msg["face_id"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/cameras/set_enabled",
+        vol.Optional("entry_id"): str,
+        vol.Required("camera_id"): str,
+        vol.Required("enabled"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_cameras_set_enabled(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Enable or disable continuous detection on a camera."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        await entry.runtime_data.hub.async_set_camera_enabled(
+            msg["camera_id"],
+            msg["enabled"],
+        )
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(
+        msg["id"],
+        {"camera_id": msg["camera_id"], "enabled": msg["enabled"]},
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/cameras/identify",
+        vol.Optional("entry_id"): str,
+        vol.Required("camera_id"): str,
+        vol.Optional("duration_s", default=3.0): vol.All(
+            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
+        ),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_cameras_identify(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Run on-demand best-shot face identification on a camera."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        results = await entry.runtime_data.client.identify(
+            msg["camera_id"],
+            duration_s=msg["duration_s"],
+        )
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    connection.send_result(
+        msg["id"],
+        {
+            "camera_id": msg["camera_id"],
+            "results": [item.to_dict() for item in results],
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/cameras/capture_sample",
+        vol.Optional("entry_id"): str,
+        vol.Required("camera_id"): str,
+        vol.Required("person_id"): str,
+        vol.Optional("duration_s", default=3.0): vol.All(
+            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
+        ),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_cameras_capture_sample(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Capture a training sample directly from a live camera."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    try:
+        sample = await entry.runtime_data.client.capture_sample(
+            msg["camera_id"],
+            msg["person_id"],
+            duration_s=msg["duration_s"],
+        )
+    except (EngineConnectionError, EngineError) as err:
+        _send_engine_error(connection, msg["id"], err)
+        return
+
+    payload = sample.to_dict()
+    sample_img_id = _extract_image_id(sample.image_url, sample.id)
+    payload["image_url"] = sign_image_url(hass, entry.entry_id, "sample", sample_img_id)
+    connection.send_result(msg["id"], payload)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/subscribe",
+        vol.Optional("entry_id"): str,
+    }
+)
+@websocket_api.require_admin
+@callback
+def ws_subscribe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Subscribe to live hub state/persons/faces/connection change notifications."""
+    entry = _resolve_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    entry_id = entry.entry_id
+    hub = entry.runtime_data.hub
+    msg_id: int = msg["id"]
+
+    @callback
+    def _on_camera_state(camera_id: str | None = None) -> None:
+        connection.send_message(
+            websocket_api.event_message(
+                msg_id,
+                {"event": "camera_state", "camera_id": camera_id},
+            )
+        )
+
+    @callback
+    def _on_persons_changed() -> None:
+        connection.send_message(
+            websocket_api.event_message(msg_id, {"event": "persons_changed"})
+        )
+
+    @callback
+    def _on_faces_changed() -> None:
+        connection.send_message(
+            websocket_api.event_message(msg_id, {"event": "faces_changed"})
+        )
+
+    @callback
+    def _on_connection_changed() -> None:
+        connection.send_message(
+            websocket_api.event_message(
+                msg_id,
+                {"event": "connection_changed", "connected": hub.connected},
+            )
+        )
+
+    unsubs: list[Callable[[], None]] = [
+        async_dispatcher_connect(hass, signal_camera_state(entry_id), _on_camera_state),
+        async_dispatcher_connect(hass, signal_persons_changed(entry_id), _on_persons_changed),
+        async_dispatcher_connect(hass, signal_faces_changed(entry_id), _on_faces_changed),
+        async_dispatcher_connect(
+            hass, signal_connection_changed(entry_id), _on_connection_changed
+        ),
+    ]
+
+    @callback
+    def _cleanup() -> None:
+        for unsub in unsubs:
+            unsub()
+        unsubs.clear()
+
+    connection.subscriptions[msg_id] = _cleanup
+    connection.send_result(msg_id)
