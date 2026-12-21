@@ -14,12 +14,51 @@ from ha_vision_engine.contracts import (
 )
 from ha_vision_engine.vision.geometry import align_face
 from ha_vision_engine.vision.quality import (
+    compute_eye_tenengrad,
     compute_pose,
+    compute_pose_3d,
     compute_sharpness,
     evaluate_face_quality,
     to_grayscale,
 )
 from tests.vision.fakes import make_sharp_face_image, make_unit_embedding
+
+
+def test_vision_settings_defaults_and_face_quality_to_dict_pitch() -> None:
+    settings = VisionSettings()
+    assert settings.min_sharpness == 80.0
+    assert settings.max_motion == 0.05
+    assert settings.min_det_score == 0.78
+    assert settings.max_pitch == 0.28
+
+    q = FaceQuality(
+        sharpness=120.5,
+        size=110,
+        yaw=0.05,
+        roll=2.0,
+        motion=0.01,
+        det_score=0.92,
+        score=0.81,
+        passed=True,
+        reasons=(),
+        pitch=0.04,
+    )
+    as_dict = q.to_dict()
+    assert as_dict["pitch"] == pytest.approx(0.04)
+
+    # Backwards-compatible construction without pitch defaults to 0.0
+    q_default = FaceQuality(
+        sharpness=120.5,
+        size=110,
+        yaw=0.05,
+        roll=2.0,
+        motion=0.01,
+        det_score=0.92,
+        score=0.81,
+        passed=True,
+        reasons=(),
+    )
+    assert q_default.pitch == 0.0
 
 
 def test_sharp_frontal_large_face_passes_static_gate() -> None:
@@ -41,9 +80,132 @@ def test_sharp_frontal_large_face_passes_static_gate() -> None:
     assert quality.size == 120
     assert quality.sharpness >= settings.min_sharpness
     assert quality.yaw <= settings.max_yaw
+    assert quality.pitch <= settings.max_pitch
     assert quality.roll <= settings.max_roll_deg
     assert quality.motion == 0.0
     assert 0.5 < quality.score <= 1.0
+
+
+def test_sharp_border_with_motion_blurred_inner_face_fails_blurry() -> None:
+    import cv2
+
+    settings = VisionSettings()
+
+    # Build a realistic 112x112 aligned face with soft natural skin and crisp eyes/brows
+    sharp_face = np.full((112, 112, 3), 165, dtype=np.uint8)
+    cv2.line(sharp_face, (28, 41), (48, 40), (50, 50, 50), 2)
+    cv2.line(sharp_face, (64, 40), (84, 41), (50, 50, 50), 2)
+    for ex, ey in [(38, 52), (74, 52)]:
+        cv2.ellipse(sharp_face, (ex, ey), (9, 5), 0, 0, 360, (225, 225, 225), -1)
+        cv2.circle(sharp_face, (ex, ey), 4, (55, 45, 40), -1)
+        cv2.circle(sharp_face, (ex, ey), 2, (15, 15, 15), -1)
+        cv2.ellipse(sharp_face, (ex, ey), (9, 5), 0, 0, 360, (35, 35, 35), 1)
+    cv2.line(sharp_face, (56, 56), (56, 72), (110, 110, 110), 2)
+    cv2.line(sharp_face, (42, 92), (71, 92), (80, 60, 120), 2)
+
+    img_ref, bbox, lm = make_sharp_face_image(face_size=120)
+    del img_ref
+
+    q_sharp = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=lm,
+        aligned_bgr=sharp_face,
+        settings=settings,
+        static=True,
+    )
+    assert q_sharp.passed is True
+    assert q_sharp.sharpness >= settings.min_sharpness
+
+    # Apply directional motion blur to the face interior, then paste a razor-sharp
+    # collar/cable/background checkerboard around the outer border.
+    blur_face = cv2.GaussianBlur(sharp_face, (3, 3), sigmaX=0.8)
+    k = 11
+    motion_kernel = np.zeros((k, k), dtype=np.float32)
+    np.fill_diagonal(motion_kernel, 1.0 / k)
+    blur_face = cv2.filter2D(blur_face, -1, motion_kernel)
+
+    yy, xx = np.mgrid[0:112, 0:112]
+    outer_mask = (yy < 20) | (yy >= 90) | (xx < 16) | (xx >= 96)
+    checker = (((xx // 2) + (yy // 2)) % 2).astype(np.uint8) * 245
+    blur_face[outer_mask] = np.stack([checker[outer_mask]] * 3, axis=-1)
+
+    # Full-frame Laplacian would be huge (> 10,000), but inner-face sharpness MUST fail blurry!
+    full_lap = float(cv2.Laplacian(to_grayscale(blur_face), cv2.CV_64F).var())
+    assert full_lap > 10_000.0
+
+    q_motion_blur = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=lm,
+        aligned_bgr=blur_face,
+        settings=settings,
+        static=True,
+    )
+    assert q_motion_blur.passed is False
+    assert "blurry" in q_motion_blur.reasons
+    assert q_motion_blur.sharpness < settings.min_sharpness
+
+    # Smeared eye band with sharp lower face (e.g. beard/teeth) MUST also fail blurry via Tenengrad
+    smeared_eyes = np.full((112, 112, 3), 160, dtype=np.uint8)
+    yy_low, xx_low = np.mgrid[60:88, 20:92]
+    low_chk = (((xx_low // 2) + (yy_low // 2)) % 2).astype(np.uint8) * 180 + 40
+    smeared_eyes[60:88, 20:92] = np.stack([low_chk] * 3, axis=-1)
+    assert compute_eye_tenengrad(smeared_eyes) < 50.0
+    q_smeared_eyes = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=lm,
+        aligned_bgr=smeared_eyes,
+        settings=settings,
+        static=True,
+    )
+    assert q_smeared_eyes.passed is False
+    assert "blurry" in q_smeared_eyes.reasons
+
+
+def test_looking_down_high_pitch_and_foreshortening_fail_not_frontal() -> None:
+    settings = VisionSettings(max_pitch=0.28)
+    img, bbox, landmarks = make_sharp_face_image(face_size=120)
+    aligned = align_face(img, landmarks)
+
+    # 1. Looking down: nose drops very close to mouth (nose_ratio ~ 0.88 -> pitch ~ 0.38 > 0.28)
+    looking_down = landmarks.copy()
+    eyes_mid_y = 0.5 * (float(landmarks[0, 1]) + float(landmarks[1, 1]))
+    mouth_mid_y = 0.5 * (float(landmarks[3, 1]) + float(landmarks[4, 1]))
+    looking_down[2, 1] = eyes_mid_y + 0.88 * (mouth_mid_y - eyes_mid_y)
+
+    q_down = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=looking_down,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_down.passed is False
+    assert "not_frontal" in q_down.reasons
+    assert q_down.pitch > settings.max_pitch
+
+    # 2. Severe vertical foreshortening (face_h / inter_eye < 0.60)
+    foreshortened = landmarks.copy()
+    inter_eye = float(np.linalg.norm(landmarks[1] - landmarks[0]))
+    short_h = 0.40 * inter_eye
+    foreshortened[2, 1] = eyes_mid_y + 0.50 * short_h
+    foreshortened[3, 1] = eyes_mid_y + short_h
+    foreshortened[4, 1] = eyes_mid_y + short_h
+
+    q_short = evaluate_face_quality(
+        bbox=bbox,
+        det_score=0.95,
+        landmarks=foreshortened,
+        aligned_bgr=aligned,
+        settings=settings,
+        static=True,
+    )
+    assert q_short.passed is False
+    assert "not_frontal" in q_short.reasons
+    assert q_short.pitch > settings.max_pitch
 
 
 def test_blurry_face_is_rejected_with_blurry_reason() -> None:
@@ -159,7 +321,7 @@ def test_stream_mode_rejects_moving_face_and_rewards_still_face() -> None:
     assert q_still.passed is True
     assert q_still.motion == pytest.approx(0.0, abs=1e-5)
 
-    # Initial frame without prior reference should score lower than confirmed still frame
+    # Initial frame without prior reference in stream mode MUST NEVER pass (motion=1.0, "moving")
     q_initial = evaluate_face_quality(
         bbox=bbox1,
         det_score=0.95,
@@ -170,8 +332,25 @@ def test_stream_mode_rejects_moving_face_and_rewards_still_face() -> None:
         prev_aligned_gray=None,
         static=False,
     )
-    assert q_initial.passed is True
+    assert q_initial.passed is False
+    assert q_initial.motion == pytest.approx(1.0)
+    assert "moving" in q_initial.reasons
     assert q_still.score > q_initial.score
+
+    # Missing prev_aligned_gray alone also MUST NEVER pass in stream mode
+    q_no_gray = evaluate_face_quality(
+        bbox=bbox1,
+        det_score=0.95,
+        landmarks=lm1,
+        aligned_bgr=aligned1,
+        settings=settings,
+        prev_landmarks=lm1,
+        prev_aligned_gray=None,
+        static=False,
+    )
+    assert q_no_gray.passed is False
+    assert q_no_gray.motion == pytest.approx(1.0)
+    assert "moving" in q_no_gray.reasons
 
     # Fast-moving face (shifted by 12 pixels relative to ~38px inter-eye -> > 0.30)
     img2, bbox2, lm2 = make_sharp_face_image(face_center=(172, 125), face_size=120, seed=99)
@@ -199,6 +378,11 @@ def test_compute_pose_and_sharpness_helpers() -> None:
     yaw, roll = compute_pose(lm)
     assert yaw == pytest.approx(0.0, abs=1e-5)
     assert roll == pytest.approx(0.0, abs=1e-5)
+
+    yaw3, pitch3, roll3 = compute_pose_3d(lm)
+    assert yaw3 == pytest.approx(0.0, abs=1e-5)
+    assert pitch3 == pytest.approx(abs(25.0 / 45.0 - 0.5), abs=1e-5)
+    assert roll3 == pytest.approx(0.0, abs=1e-5)
 
     flat = np.full((112, 112, 3), 128, dtype=np.uint8)
     assert compute_sharpness(flat) == pytest.approx(0.0, abs=1e-5)

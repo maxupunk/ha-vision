@@ -129,11 +129,12 @@ class VisionSettings:
     recognition_threshold: float = 0.45
     review_margin: float = 0.10
     min_face_size: int = 80
-    min_sharpness: float = 60.0
-    max_motion: float = 0.08
+    min_sharpness: float = 80.0
+    max_motion: float = 0.05
     max_yaw: float = 0.35
+    max_pitch: float = 0.28
     max_roll_deg: float = 20.0
-    min_det_score: float = 0.6
+    min_det_score: float = 0.78
     best_shot_window_s: float = 2.0
     recognition_cooldown_s: float = 30.0
     device: str = "AUTO"
@@ -155,6 +156,7 @@ class FaceQuality:
     score: float
     passed: bool
     reasons: tuple[str, ...]
+    pitch: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize quality metrics to a JSON-friendly dictionary."""
@@ -162,6 +164,7 @@ class FaceQuality:
             "sharpness": round(float(self.sharpness), 3),
             "size": int(self.size),
             "yaw": round(float(self.yaw), 4),
+            "pitch": round(float(self.pitch), 4),
             "roll": round(float(self.roll), 3),
             "motion": round(float(self.motion), 4),
             "det_score": round(float(self.det_score), 4),
@@ -263,6 +266,7 @@ def select_single_face(shots: Sequence[FaceShot]) -> FaceShot:
         ),
         "not_frontal": (
             f"Face is not frontal enough (yaw={dominant.quality.yaw:.2f}, "
+            f"pitch={dominant.quality.pitch:.2f}, "
             f"roll={dominant.quality.roll:.1f}deg)."
         ),
         "low_confidence": (
@@ -330,6 +334,8 @@ class VisionEngineProtocol(Protocol):
     ) -> list[tuple[FaceShot, Match]]: ...
 
     def analyze_image(self, jpeg: bytes) -> list[FaceShot]: ...
+
+    def get_latest_frame_jpeg(self, camera_id: str) -> bytes | None: ...
 
     def health(self) -> dict[str, Any]: ...
 

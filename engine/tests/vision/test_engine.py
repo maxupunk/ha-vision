@@ -13,7 +13,7 @@ from ha_vision_engine.contracts import (
     select_single_face,
 )
 from ha_vision_engine.vision.engine import VisionEngine
-from ha_vision_engine.vision.geometry import encode_jpeg
+from ha_vision_engine.vision.geometry import decode_jpeg, encode_jpeg
 from ha_vision_engine.vision.protocols import FaceDetection, PersonDetection
 from ha_vision_engine.vision.recognition import FaceIndex
 from tests.vision.fakes import (
@@ -56,15 +56,17 @@ def test_engine_dual_stream_occupancy_and_best_shot_recognition() -> None:
     record_url = "rtsp://10.0.0.10:554/main"
 
     # Substream pushes 3 frames (min_frames_on=2 -> turns occupancy ON on frame 1)
-    # Main stream pushes 1 blurry frame then 3 sharp still frames over 0.5s (window=0.3s)
+    # Main stream pushes 2 warm-up frames (< 0.5s) then 4 sharp still frames (bracketed stillness)
     factory = FakeFrameReaderFactory(
         frames_by_url={
             detect_url: [(blur_img, 10.0), (sharp_img, 10.3), (sharp_img, 10.6)],
             record_url: [
                 (blur_img, 10.3),
-                (sharp_img, 10.4),
                 (sharp_img, 10.5),
-                (sharp_img, 10.8),
+                (sharp_img, 10.9),
+                (sharp_img, 11.1),
+                (sharp_img, 11.3),
+                (sharp_img, 11.5),
             ],
         }
     )
@@ -100,6 +102,7 @@ def test_engine_dual_stream_occupancy_and_best_shot_recognition() -> None:
 
         shot, match = events.best_faces[0]
         assert shot.camera_id == "laboratorio"
+        assert shot.ts >= 10.9
         assert shot.quality.passed is True
         assert shot.crop_jpeg.startswith(b"\xff\xd8")
         assert shot.snapshot_jpeg.startswith(b"\xff\xd8")
@@ -435,5 +438,125 @@ def test_engine_missing_env_var_sets_camera_error_in_loop_and_identify(
             and st.error == "missing env HA_VISION_X"
             for st in events.statuses
         )
+    finally:
+        engine.stop()
+
+
+def test_engine_get_latest_frame_jpeg_returns_jpeg_and_none_when_unavailable() -> None:
+    sharp_img, _, _ = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    url_active = "rtsp://10.0.0.10:554/active_cam"
+    url_empty = "rtsp://10.0.0.10:554/empty_cam"
+
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            url_active: [(sharp_img, 1.0)],
+            url_empty: [],
+        }
+    )
+    engine = VisionEngine(
+        settings=VisionSettings(),
+        events=RecordingEvents(),
+        matcher=FaceIndex(),
+        person_detector=FakePersonDetector(),
+        face_detector=FakeFaceDetector(),
+        face_embedder=FakeFaceEmbedder(),
+        reader_factory=factory,
+    )
+
+    try:
+        # Unknown camera -> None
+        assert engine.get_latest_frame_jpeg("nonexistent") is None
+
+        engine.apply_cameras(
+            [
+                CameraConfig(id="active_cam", name="Active", detect_url=url_active, enabled=True),
+                CameraConfig(id="empty_cam", name="Empty", detect_url=url_empty, enabled=True),
+            ]
+        )
+
+        # Camera with no frames decoded yet -> None
+        assert engine.get_latest_frame_jpeg("empty_cam") is None
+
+        # Active camera returns valid cached JPEG once a frame is received
+        assert _wait_until(
+            lambda: engine.get_latest_frame_jpeg("active_cam") is not None, timeout_s=2.0
+        )
+        jpeg1 = engine.get_latest_frame_jpeg("active_cam")
+        assert jpeg1 is not None
+        assert jpeg1.startswith(b"\xff\xd8")
+        decoded = decode_jpeg(jpeg1)
+        assert decoded is not None
+        assert decoded.shape[:2] == sharp_img.shape[:2]
+
+        # Repeated fetch within cache TTL returns the cached bytes object
+        jpeg2 = engine.get_latest_frame_jpeg("active_cam")
+        assert jpeg2 == jpeg1
+
+        # Disabling camera clears cached live snapshot
+        engine.set_enabled("active_cam", False)
+        assert engine.get_latest_frame_jpeg("active_cam") is None
+    finally:
+        engine.stop()
+
+
+def test_record_stream_warmup_skips_initial_frames() -> None:
+    emb = make_unit_embedding(91)
+    index = FaceIndex(threshold=0.45)
+    index.rebuild({"alice": [emb]})
+
+    sharp_img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    detect_url = "rtsp://10.0.0.10:554/warmup_sub"
+    record_url = "rtsp://10.0.0.10:554/warmup_main"
+
+    # First 3 record frames are within 0.5s warmup (t=20.0, 20.2, 20.4) and MUST be skipped;
+    # only frames at t >= 20.5 feed face detection!
+    face_det = FakeFaceDetector(
+        lambda frame, thresh: [FaceDetection(bbox=bbox, score=0.95, landmarks=lm)]
+    )
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            detect_url: [(sharp_img, 20.0), (sharp_img, 20.1)],
+            record_url: [
+                (sharp_img, 20.0),
+                (sharp_img, 20.2),
+                (sharp_img, 20.4),
+                (sharp_img, 20.6),
+                (sharp_img, 20.8),
+                (sharp_img, 21.0),
+            ],
+        }
+    )
+    events = RecordingEvents()
+    engine = VisionEngine(
+        settings=VisionSettings(best_shot_window_s=0.3),
+        events=events,
+        matcher=index,
+        person_detector=FakePersonDetector(
+            lambda frame, conf: [PersonDetection(bbox=(10, 10, 200, 220), confidence=0.9)]
+        ),
+        face_detector=face_det,
+        face_embedder=FakeFaceEmbedder(default_embedding=emb),
+        reader_factory=factory,
+    )
+
+    try:
+        engine.apply_cameras(
+            [
+                CameraConfig(
+                    id="cam_warmup",
+                    name="Warmup",
+                    detect_url=detect_url,
+                    record_url=record_url,
+                    min_frames_on=2,
+                )
+            ]
+        )
+        assert _wait_until(lambda: len(events.best_faces) >= 1, timeout_s=3.0)
+        shot, match = events.best_faces[0]
+        assert match.person_id == "alice"
+        # Winner must be the middle post-warmup frame (20.8), never a warmup frame (< 20.5)
+        assert shot.ts == pytest.approx(20.8)
+        # Exactly the 3 post-warmup frames were passed to face_det (warmup frames skipped)
+        assert face_det.calls == 3
     finally:
         engine.stop()

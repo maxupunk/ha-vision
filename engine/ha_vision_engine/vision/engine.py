@@ -291,7 +291,7 @@ class VisionEngine(VisionEngineProtocol):
             hwaccel=settings.hwaccel,
             on_status=None,
         )
-        selector = BestShotSelector(settings)
+        selector = BestShotSelector(settings, require_bracket=False)
         candidates: list[BestShotCandidate] = []
         pre_thresh = min(0.25, max(0.05, settings.min_det_score * 0.5))
         burst_s = max(0.1, float(duration_s))
@@ -396,6 +396,14 @@ class VisionEngine(VisionEngineProtocol):
 
         shots.sort(key=lambda s: (s.quality.passed, s.quality.score), reverse=True)
         return shots
+
+    def get_latest_frame_jpeg(self, camera_id: str) -> bytes | None:
+        """Return the latest live camera frame as JPEG bytes, or ``None`` if unavailable."""
+        with self._lock:
+            worker = self._workers.get(camera_id)
+        if worker is None:
+            return None
+        return worker.get_latest_frame_jpeg()
 
     def health(self) -> dict[str, Any]:
         """Return diagnostic health snapshot of loaded models, device, and camera workers."""

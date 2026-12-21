@@ -10,6 +10,16 @@ from numpy.typing import NDArray
 
 from ha_vision_engine.contracts import FaceQuality, VisionSettings
 
+_INNER_FACE_Y = (22, 88)
+_INNER_FACE_X = (18, 94)
+_EYE_BAND_Y = (22, 58)
+_EYE_BAND_X = (16, 96)
+_DENOISE_KERNEL = (3, 3)
+_DENOISE_SIGMA = 0.6
+_EYE_TENENGRAD_SCALE = 35.0
+_FORESHORTEN_RATIO = 0.60
+_FORESHORTEN_OFFSET = 0.25
+
 
 def to_grayscale(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
     """Convert a BGR uint8 image to single-channel grayscale (pass-through if already 2D)."""
@@ -18,33 +28,106 @@ def to_grayscale(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
     return np.asarray(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), dtype=np.uint8)
 
 
-def compute_sharpness(aligned_face: NDArray[np.uint8]) -> float:
-    """Compute Laplacian variance on a grayscale aligned 112x112 face crop."""
+def _crop_aligned_roi(
+    gray: NDArray[np.uint8],
+    y_bounds: tuple[int, int],
+    x_bounds: tuple[int, int],
+) -> NDArray[np.uint8]:
+    """Slice an ArcFace-112 ROI, scaling proportionally if ``gray`` is not 112x112."""
+    h, w = gray.shape[:2]
+    if h == 112 and w == 112:
+        return gray[y_bounds[0] : y_bounds[1], x_bounds[0] : x_bounds[1]]
+    y1 = min(h - 1, max(0, int(round(h * y_bounds[0] / 112.0))))
+    y2 = min(h, max(y1 + 1, int(round(h * y_bounds[1] / 112.0))))
+    x1 = min(w - 1, max(0, int(round(w * x_bounds[0] / 112.0))))
+    x2 = min(w, max(x1 + 1, int(round(w * x_bounds[1] / 112.0))))
+    return gray[y1:y2, x1:x2]
+
+
+def _denoise_aligned_gray(aligned_face: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Convert to grayscale and apply light Gaussian denoise to suppress codec ringing."""
     gray = to_grayscale(aligned_face)
-    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    return np.asarray(
+        cv2.GaussianBlur(gray, _DENOISE_KERNEL, sigmaX=_DENOISE_SIGMA),
+        dtype=np.uint8,
+    )
 
 
-def compute_pose(landmarks: NDArray[np.float32]) -> tuple[float, float]:
-    """Estimate frontal pose ``(yaw_proxy, roll_deg)`` from 5 SCRFD landmarks.
+def _eye_tenengrad_from_denoised(denoised_gray: NDArray[np.uint8]) -> float:
+    """Compute Sobel gradient energy (Tenengrad) on the aligned eye band ``[22:58, 16:96]``."""
+    eye_roi = _crop_aligned_roi(denoised_gray, _EYE_BAND_Y, _EYE_BAND_X)
+    gx = cv2.Sobel(eye_roi, cv2.CV_64F, 1, 0, ksize=3)
+    gy = cv2.Sobel(eye_roi, cv2.CV_64F, 0, 1, ksize=3)
+    return float(np.mean(gx * gx + gy * gy))
+
+
+def compute_eye_tenengrad(aligned_face: NDArray[np.uint8]) -> float:
+    """Compute Sobel gradient energy on the denoised eye band of an aligned 112x112 face."""
+    denoised = _denoise_aligned_gray(aligned_face)
+    return _eye_tenengrad_from_denoised(denoised)
+
+
+def compute_sharpness(aligned_face: NDArray[np.uint8]) -> float:
+    """Compute anti-blur sharpness combining inner-face Laplacian variance and eye Tenengrad.
+
+    Crops strictly to the inner face ROI ``[22:88, 18:94]`` (excluding collars, hair,
+    and background edges) after light ``3x3`` Gaussian denoising (``sigmaX=0.6``), and
+    takes the minimum against scaled eye-band ``[22:58, 16:96]`` Sobel gradient energy
+    so smeared eyes cannot be masked by sharp outer borders or lower-face texture.
+    """
+    denoised = _denoise_aligned_gray(aligned_face)
+    inner_roi = _crop_aligned_roi(denoised, _INNER_FACE_Y, _INNER_FACE_X)
+    inner_laplacian = float(cv2.Laplacian(inner_roi, cv2.CV_64F).var())
+    eye_tenengrad_scaled = _eye_tenengrad_from_denoised(denoised) / _EYE_TENENGRAD_SCALE
+    return float(min(inner_laplacian, eye_tenengrad_scaled))
+
+
+def compute_pose_3d(landmarks: NDArray[np.float32]) -> tuple[float, float, float]:
+    """Estimate frontal pose ``(yaw_proxy, pitch_proxy, roll_deg)`` from 5 SCRFD landmarks.
 
     Landmarks order: ``[left_eye, right_eye, nose, left_mouth, right_mouth]``.
     - ``yaw_proxy = abs(nose_x - eyes_mid_x) / inter_eye_dist``
+    - ``pitch_proxy = abs((nose_y - eyes_mid_y) / face_h - 0.50)``, penalized when
+      ``face_h / inter_eye < 0.60`` (severe looking-down/up vertical foreshortening)
     - ``roll_deg = abs(atan2(right_eye_y - left_eye_y, right_eye_x - left_eye_x))`` in degrees
     """
     pts = np.asarray(landmarks, dtype=np.float32)
     if pts.shape != (5, 2):
-        return 1.0, 90.0
+        return 1.0, 1.0, 90.0
     left_eye = pts[0]
     right_eye = pts[1]
     nose = pts[2]
+    left_mouth = pts[3]
+    right_mouth = pts[4]
+
     inter_eye = float(np.linalg.norm(right_eye - left_eye))
     if inter_eye <= 1e-6:
-        return 1.0, 90.0
+        return 1.0, 1.0, 90.0
+
     eyes_mid_x = 0.5 * (float(left_eye[0]) + float(right_eye[0]))
     yaw = abs(float(nose[0]) - eyes_mid_x) / inter_eye
+
+    eyes_mid_y = 0.5 * (float(left_eye[1]) + float(right_eye[1]))
+    mouth_mid_y = 0.5 * (float(left_mouth[1]) + float(right_mouth[1]))
+    face_h = mouth_mid_y - eyes_mid_y
+    if face_h <= 1e-6:
+        pitch = 1.0
+    else:
+        nose_ratio = (float(nose[1]) - eyes_mid_y) / max(face_h, 1e-6)
+        pitch = abs(nose_ratio - 0.50)
+        aspect = face_h / inter_eye
+        if aspect < _FORESHORTEN_RATIO:
+            pitch = max(pitch, _FORESHORTEN_RATIO - aspect + _FORESHORTEN_OFFSET)
+
     dx = float(right_eye[0] - left_eye[0])
     dy = float(right_eye[1] - left_eye[1])
     roll = abs(math.degrees(math.atan2(dy, dx)))
+    return yaw, pitch, roll
+
+
+def compute_pose(landmarks: NDArray[np.float32]) -> tuple[float, float]:
+    """Estimate frontal pose ``(yaw_proxy, roll_deg)`` from 5 SCRFD landmarks."""
+    yaw, _pitch, roll = compute_pose_3d(landmarks)
     return yaw, roll
 
 
@@ -79,6 +162,40 @@ def compute_face_motion(
     return float(0.6 * landmark_disp + 0.4 * crop_diff)
 
 
+def compute_quality_score(
+    *,
+    sharpness: float,
+    size: int,
+    yaw: float,
+    pitch: float,
+    roll: float,
+    motion: float,
+    settings: VisionSettings,
+    static: bool = False,
+) -> float:
+    """Compute the weighted composite quality score in ``[0.0, 1.0]``."""
+    sharp_half = max(settings.min_sharpness * 2.0, 1.0)
+    sharp_norm = sharpness / (sharpness + sharp_half) if sharpness > 0.0 else 0.0
+
+    still_norm = 1.0 if static else max(0.0, 1.0 - motion / max(settings.max_motion, 1e-6))
+
+    yaw_norm = max(0.0, 1.0 - yaw / max(settings.max_yaw, 1e-6))
+    pitch_norm = max(0.0, 1.0 - pitch / max(settings.max_pitch, 1e-6))
+    roll_norm = max(0.0, 1.0 - roll / max(settings.max_roll_deg, 1e-6))
+    frontal_norm = (yaw_norm + pitch_norm + roll_norm) / 3.0
+
+    size_denom = max(float(settings.min_face_size) * 2.5, 1.0)
+    size_norm = min(1.0, max(0.0, float(size) / size_denom))
+
+    score = (
+        0.35 * sharp_norm
+        + 0.30 * still_norm
+        + 0.20 * frontal_norm
+        + 0.15 * size_norm
+    )
+    return min(1.0, max(0.0, float(score)))
+
+
 def evaluate_face_quality(
     *,
     bbox: tuple[int, int, int, int],
@@ -93,54 +210,47 @@ def evaluate_face_quality(
     """Evaluate all quality gates and compute the weighted composite quality score.
 
     In stream mode (``static=False``), when no previous frame exists yet for a face
-    track, motion defaults to ``0.5 * settings.max_motion`` so a single-frame face can
-    still pass while any subsequently confirmed still frame scores strictly higher.
+    track, motion is set to ``1.0`` and ``"moving"`` is appended so a single-frame
+    detection can never pass without temporal stillness confirmation.
     In static mode (``static=True``), motion is set to ``0.0`` and never rejected.
     """
     x1, y1, x2, y2 = bbox
     size = max(0, min(int(x2 - x1), int(y2 - y1)))
     aligned_gray = to_grayscale(aligned_bgr)
     sharpness = compute_sharpness(aligned_gray)
-    yaw, roll = compute_pose(landmarks)
+    yaw, pitch, roll = compute_pose_3d(landmarks)
 
+    has_prev = prev_landmarks is not None and prev_aligned_gray is not None
     if static:
         motion = 0.0
-    elif prev_landmarks is not None and prev_aligned_gray is not None:
+    elif has_prev:
+        assert prev_landmarks is not None and prev_aligned_gray is not None
         motion = compute_face_motion(landmarks, prev_landmarks, aligned_gray, prev_aligned_gray)
     else:
-        motion = 0.5 * settings.max_motion
+        motion = 1.0
 
     reasons: list[str] = []
     if size < settings.min_face_size:
         reasons.append("too_small")
     if sharpness < settings.min_sharpness:
         reasons.append("blurry")
-    if yaw > settings.max_yaw or roll > settings.max_roll_deg:
+    if yaw > settings.max_yaw or pitch > settings.max_pitch or roll > settings.max_roll_deg:
         reasons.append("not_frontal")
     if det_score < settings.min_det_score:
         reasons.append("low_confidence")
-    if not static and motion > settings.max_motion:
+    if not static and (not has_prev or motion > settings.max_motion):
         reasons.append("moving")
 
-    sharp_half = max(settings.min_sharpness * 2.0, 1.0)
-    sharp_norm = sharpness / (sharpness + sharp_half) if sharpness > 0.0 else 0.0
-
-    still_norm = 1.0 if static else max(0.0, 1.0 - motion / max(settings.max_motion, 1e-6))
-
-    yaw_norm = max(0.0, 1.0 - yaw / max(settings.max_yaw, 1e-6))
-    roll_norm = max(0.0, 1.0 - roll / max(settings.max_roll_deg, 1e-6))
-    frontal_norm = 0.5 * yaw_norm + 0.5 * roll_norm
-
-    size_denom = max(float(settings.min_face_size) * 2.5, 1.0)
-    size_norm = min(1.0, max(0.0, float(size) / size_denom))
-
-    score = (
-        0.35 * sharp_norm
-        + 0.30 * still_norm
-        + 0.20 * frontal_norm
-        + 0.15 * size_norm
+    score = compute_quality_score(
+        sharpness=sharpness,
+        size=size,
+        yaw=yaw,
+        pitch=pitch,
+        roll=roll,
+        motion=motion,
+        settings=settings,
+        static=static,
     )
-    score = min(1.0, max(0.0, float(score)))
 
     return FaceQuality(
         sharpness=sharpness,
@@ -152,4 +262,5 @@ def evaluate_face_quality(
         score=score,
         passed=len(reasons) == 0,
         reasons=tuple(reasons),
+        pitch=pitch,
     )

@@ -18,8 +18,11 @@ from ha_vision_engine.vision.protocols import (
     PersonDetector,
 )
 from ha_vision_engine.vision.quality import (
+    compute_eye_tenengrad,
     compute_face_motion,
     compute_pose,
+    compute_pose_3d,
+    compute_quality_score,
     compute_sharpness,
     evaluate_face_quality,
 )
@@ -44,8 +47,11 @@ __all__ = [
     "PersonDetector",
     "RecognitionCooldown",
     "VisionEngine",
+    "compute_eye_tenengrad",
     "compute_face_motion",
     "compute_pose",
+    "compute_pose_3d",
+    "compute_quality_score",
     "compute_sharpness",
     "evaluate_face_quality",
 ]

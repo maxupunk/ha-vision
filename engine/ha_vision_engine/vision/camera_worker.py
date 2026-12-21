@@ -37,6 +37,8 @@ from ha_vision_engine.vision.protocols import (
 logger = logging.getLogger(__name__)
 
 RECORD_STREAM_TAIL_S = 5.0
+RECORD_STREAM_WARMUP_S = 0.5
+SNAPSHOT_CACHE_TTL_S = 1.0
 
 
 class InferenceProxy:
@@ -66,9 +68,12 @@ class CameraWorker:
         reader_factory: FrameReaderFactory,
         *,
         record_tail_s: float = RECORD_STREAM_TAIL_S,
+        record_warmup_s: float = RECORD_STREAM_WARMUP_S,
+        snapshot_cache_ttl_s: float = SNAPSHOT_CACHE_TTL_S,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._lock = threading.RLock()
+        self._frame_lock = threading.Lock()
         self._config = config
         self._settings = settings
         self._events = events
@@ -76,6 +81,8 @@ class CameraWorker:
         self._inference = inference
         self._reader_factory = reader_factory
         self._record_tail_s = max(0.0, float(record_tail_s))
+        self._record_warmup_s = max(0.0, float(record_warmup_s))
+        self._snapshot_cache_ttl_s = max(0.0, float(snapshot_cache_ttl_s))
         self._clock = clock
 
         self._motion = MotionPrefilter(
@@ -96,9 +103,18 @@ class CameraWorker:
 
         self._detect_reader: FrameReader | None = None
         self._record_reader: FrameReader | None = None
+        self._record_first_ts: float | None = None
+        self._record_first_mono: float | None = None
         self._face_active: bool = False
         self._off_ts: float | None = None
         self._off_mono: float | None = None
+
+        self._latest_frame_bgr: NDArray[np.uint8] | None = None
+        self._latest_frame_seq: int = 0
+        self._cached_jpeg: bytes | None = None
+        self._cached_jpeg_seq: int = -1
+        self._cached_jpeg_quality: int = -1
+        self._cached_jpeg_mono: float = 0.0
 
     @property
     def config(self) -> CameraConfig:
@@ -152,6 +168,43 @@ class CameraWorker:
             thread.join(timeout=3.0)
         self._thread = None
 
+    def _store_latest_frame(self, frame_bgr: NDArray[np.uint8]) -> None:
+        with self._frame_lock:
+            self._latest_frame_bgr = frame_bgr
+            self._latest_frame_seq += 1
+
+    def _clear_latest_frame(self) -> None:
+        with self._frame_lock:
+            self._latest_frame_bgr = None
+            self._cached_jpeg = None
+            self._cached_jpeg_seq = -1
+
+    def get_latest_frame_jpeg(self, quality: int = 80) -> bytes | None:
+        """Return latest decoded frame as JPEG, caching encodes for ``snapshot_cache_ttl_s``."""
+        now = time.monotonic()
+        with self._frame_lock:
+            frame = self._latest_frame_bgr
+            seq = self._latest_frame_seq
+            if frame is None:
+                return None
+            if (
+                self._cached_jpeg is not None
+                and self._cached_jpeg_quality == quality
+                and (
+                    self._cached_jpeg_seq == seq
+                    or (now - self._cached_jpeg_mono) < self._snapshot_cache_ttl_s
+                )
+            ):
+                return self._cached_jpeg
+
+        jpeg = encode_jpeg(frame, quality=quality)
+        with self._frame_lock:
+            self._cached_jpeg = jpeg
+            self._cached_jpeg_seq = seq
+            self._cached_jpeg_quality = quality
+            self._cached_jpeg_mono = now
+        return jpeg
+
     def set_enabled(self, enabled: bool) -> None:
         with self._lock:
             if self._config.enabled == enabled:
@@ -179,6 +232,7 @@ class CameraWorker:
             self._motion.reset()
             self._occupancy.reset()
             self._best_shot.reset()
+            self._clear_latest_frame()
             self._face_active = False
             self._off_ts = None
             self._off_mono = None
@@ -202,6 +256,8 @@ class CameraWorker:
     def _stop_record_reader(self) -> None:
         reader = self._record_reader
         self._record_reader = None
+        self._record_first_ts = None
+        self._record_first_mono = None
         if reader is not None:
             try:
                 reader.stop()
@@ -233,7 +289,24 @@ class CameraWorker:
             on_status=None,
         )
         reader.start()
+        self._record_first_ts = None
+        self._record_first_mono = None
         self._record_reader = reader
+
+    def _is_record_warming_up(self, rec_ts: float) -> bool:
+        """Skip initial record-stream frames to avoid H.264 decoder/auto-exposure smear."""
+        if self._record_warmup_s <= 0.0:
+            return False
+        now_mono = time.monotonic()
+        if self._record_first_ts is None:
+            self._record_first_ts = rec_ts
+            self._record_first_mono = now_mono
+            return True
+        elapsed_ts = rec_ts - self._record_first_ts
+        elapsed_mono = (
+            now_mono - self._record_first_mono if self._record_first_mono is not None else 0.0
+        )
+        return max(elapsed_ts, elapsed_mono) < self._record_warmup_s
 
     def _emit_state(self, occupancy: bool, person_count: int, ts: float) -> None:
         try:
@@ -258,7 +331,13 @@ class CameraWorker:
             try:
                 embedding = self._inference.embed_face(cand.aligned_bgr)
                 match: Match = self._matcher.match(embedding)
-                if not self._cooldown.should_emit(cam_id, match, cand.ts):
+                if not self._cooldown.should_emit(
+                    cam_id,
+                    match,
+                    cand.ts,
+                    embedding=embedding,
+                    quality_score=cand.quality.score,
+                ):
                     continue
                 crop_bgr = crop_face_with_margin(cand.frame_bgr, cand.bbox)
                 shot = FaceShot(
@@ -312,6 +391,7 @@ class CameraWorker:
                 if detect_item is not None:
                     frame_bgr, frame_ts = detect_item
                     frame_ts_seen = frame_ts
+                    self._store_latest_frame(frame_bgr)
                     should_run, _motion = self._motion.should_infer(
                         frame_bgr,
                         frame_ts,
@@ -348,7 +428,9 @@ class CameraWorker:
                     if rec_item is not None:
                         rec_frame, rec_ts = rec_item
                         frame_ts_seen = rec_ts
-                        self._process_face_frame(rec_frame, rec_ts)
+                        self._store_latest_frame(rec_frame)
+                        if not self._is_record_warming_up(rec_ts):
+                            self._process_face_frame(rec_frame, rec_ts)
 
                 # Shut down face tracking / record stream once occupancy OFF + tail elapsed
                 if not self._occupancy.occupied and self._face_active:

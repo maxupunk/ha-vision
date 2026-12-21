@@ -1,16 +1,21 @@
-"""IoU face tracking, best-shot selection, and per-person recognition cooldown."""
+"""Face tracking, 3-frame bracketed best-shot selection, and recognition cooldown/dedup."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
 
 from ha_vision_engine.contracts import FaceQuality, Match, VisionSettings
-from ha_vision_engine.vision.geometry import align_face, compute_iou
+from ha_vision_engine.vision.geometry import align_face, compute_iou, l2_normalize
 from ha_vision_engine.vision.protocols import FaceDetection
-from ha_vision_engine.vision.quality import evaluate_face_quality, to_grayscale
+from ha_vision_engine.vision.quality import (
+    compute_quality_score,
+    evaluate_face_quality,
+    to_grayscale,
+)
 
 
 @dataclass(frozen=True)
@@ -35,28 +40,35 @@ class _FaceTrack:
     last_landmarks: NDArray[np.float32]
     last_aligned_gray: NDArray[np.uint8]
     candidate_count: int = 0
+    pending_candidate: BestShotCandidate | None = None
     best_candidate: BestShotCandidate | None = None
     recognized: bool = False
 
 
 class BestShotSelector:
-    """Tracks faces across frames via IoU and selects the best still sharp shot per track.
+    """Tracks faces across frames and selects the best still sharp shot per track.
 
-    For each track, candidates are collected over ``settings.best_shot_window_s`` seconds
-    or up to ``max_candidates`` (default 10) observations, whichever comes first. Only
-    candidates passing all quality gates can win, and each track is recognized at most once.
+    When ``require_bracket=True`` (default for continuous camera streams), a candidate
+    at frame ``t`` must be still both entering (``t-1 -> t``) AND leaving (``t -> t+1``)
+    before it can become an eligible ``best_candidate``, guaranteeing stillness before,
+    during, and after shutter exposure. When ``require_bracket=False`` (e.g., short
+    burst ``identify()``), a single verified low-motion transition ``t-1 -> t`` suffices.
     """
 
     def __init__(
         self,
         settings: VisionSettings,
         *,
-        iou_threshold: float = 0.3,
+        iou_threshold: float = 0.25,
+        center_dist_ratio: float = 0.65,
+        require_bracket: bool = True,
         max_candidates: int = 10,
         stale_timeout_s: float = 1.5,
     ) -> None:
         self._settings = settings
         self._iou_threshold = float(iou_threshold)
+        self._center_dist_ratio = max(0.0, float(center_dist_ratio))
+        self._require_bracket = bool(require_bracket)
         self._max_candidates = max(1, int(max_candidates))
         self._stale_timeout_s = max(0.1, float(stale_timeout_s))
         self._tracks: dict[int, _FaceTrack] = {}
@@ -70,6 +82,80 @@ class BestShotSelector:
         """Clear all active face tracks."""
         self._tracks.clear()
 
+    def _association_priority(
+        self,
+        det_bbox: tuple[int, int, int, int],
+        track_bbox: tuple[int, int, int, int],
+    ) -> tuple[int, float, float] | None:
+        """Return greedy match priority if boxes match by IoU or normalized center distance."""
+        iou = compute_iou(det_bbox, track_bbox)
+        det_w = max(1, det_bbox[2] - det_bbox[0])
+        det_h = max(1, det_bbox[3] - det_bbox[1])
+        trk_w = max(1, track_bbox[2] - track_bbox[0])
+        trk_h = max(1, track_bbox[3] - track_bbox[1])
+        scale = float(max(det_w, det_h, trk_w, trk_h))
+        det_cx = 0.5 * (det_bbox[0] + det_bbox[2])
+        det_cy = 0.5 * (det_bbox[1] + det_bbox[3])
+        trk_cx = 0.5 * (track_bbox[0] + track_bbox[2])
+        trk_cy = 0.5 * (track_bbox[1] + track_bbox[3])
+        norm_dist = math.hypot(det_cx - trk_cx, det_cy - trk_cy) / scale
+
+        if iou >= self._iou_threshold:
+            return (1, iou, -norm_dist)
+        if norm_dist <= self._center_dist_ratio:
+            return (0, 1.0 - norm_dist, iou)
+        return None
+
+    def _consider_best(self, track: _FaceTrack, candidate: BestShotCandidate) -> None:
+        if (
+            track.best_candidate is None
+            or candidate.quality.score > track.best_candidate.quality.score
+        ):
+            track.best_candidate = candidate
+
+    def _resolve_pending(self, track: _FaceTrack, motion_next: float) -> None:
+        """Confirm or discard ``track.pending_candidate`` using transition ``t -> t+1``."""
+        pending = track.pending_candidate
+        track.pending_candidate = None
+        if pending is None or track.recognized:
+            return
+        if motion_next > self._settings.max_motion:
+            return
+
+        effective_motion = max(pending.quality.motion, motion_next)
+        new_score = compute_quality_score(
+            sharpness=pending.quality.sharpness,
+            size=pending.quality.size,
+            yaw=pending.quality.yaw,
+            pitch=pending.quality.pitch,
+            roll=pending.quality.roll,
+            motion=effective_motion,
+            settings=self._settings,
+            static=False,
+        )
+        confirmed_quality = FaceQuality(
+            sharpness=pending.quality.sharpness,
+            size=pending.quality.size,
+            yaw=pending.quality.yaw,
+            roll=pending.quality.roll,
+            motion=effective_motion,
+            det_score=pending.quality.det_score,
+            score=new_score,
+            passed=True,
+            reasons=(),
+            pitch=pending.quality.pitch,
+        )
+        confirmed = BestShotCandidate(
+            track_id=pending.track_id,
+            ts=pending.ts,
+            bbox=pending.bbox,
+            landmarks=pending.landmarks,
+            aligned_bgr=pending.aligned_bgr,
+            frame_bgr=pending.frame_bgr,
+            quality=confirmed_quality,
+        )
+        self._consider_best(track, confirmed)
+
     def process_frame(
         self,
         frame_bgr: NDArray[np.uint8],
@@ -81,18 +167,18 @@ class BestShotSelector:
         matched_track_ids: set[int] = set()
         active_tracks = list(self._tracks.values())
 
-        # Greedy best-IoU association between incoming detections and existing tracks
+        # Greedy association preferring IoU >= iou_threshold, falling back to center distance
         det_to_track: dict[int, _FaceTrack] = {}
-        pairs: list[tuple[float, int, _FaceTrack]] = []
+        pairs: list[tuple[tuple[int, float, float], int, _FaceTrack]] = []
         for det_idx, det in enumerate(detections):
             for track in active_tracks:
-                iou = compute_iou(det.bbox, track.last_bbox)
-                if iou >= self._iou_threshold:
-                    pairs.append((iou, det_idx, track))
+                priority = self._association_priority(det.bbox, track.last_bbox)
+                if priority is not None:
+                    pairs.append((priority, det_idx, track))
         pairs.sort(key=lambda item: item[0], reverse=True)
 
         used_dets: set[int] = set()
-        for _iou, det_idx, track in pairs:
+        for _priority, det_idx, track in pairs:
             if det_idx in used_dets or track.track_id in matched_track_ids:
                 continue
             det_to_track[det_idx] = track
@@ -138,6 +224,8 @@ class BestShotSelector:
                     prev_aligned_gray=track.last_aligned_gray,
                     static=False,
                 )
+                if self._require_bracket:
+                    self._resolve_pending(track, quality.motion)
                 track.last_ts = ts
                 track.last_bbox = det.bbox
                 track.last_landmarks = det.landmarks.copy()
@@ -154,11 +242,10 @@ class BestShotSelector:
                     frame_bgr=frame_bgr,
                     quality=quality,
                 )
-                if (
-                    track.best_candidate is None
-                    or candidate.quality.score > track.best_candidate.quality.score
-                ):
-                    track.best_candidate = candidate
+                if self._require_bracket:
+                    track.pending_candidate = candidate
+                else:
+                    self._consider_best(track, candidate)
 
             if not track.recognized and track.best_candidate is not None:
                 window_elapsed = (ts - track.first_ts) >= self._settings.best_shot_window_s
@@ -167,8 +254,10 @@ class BestShotSelector:
                     ready.append(track.best_candidate)
                     track.recognized = True
                     track.best_candidate = None
+                    track.pending_candidate = None
 
-        # Expire stale tracks and flush any un-recognized passing best shot before dropping
+        # Expire stale tracks and flush any confirmed passing best shot before dropping.
+        # Unconfirmed pending_candidates are NEVER emitted on expiry.
         expired_ids: list[int] = []
         for track_id, track in self._tracks.items():
             if track_id in matched_track_ids:
@@ -178,6 +267,7 @@ class BestShotSelector:
                     ready.append(track.best_candidate)
                     track.recognized = True
                     track.best_candidate = None
+                track.pending_candidate = None
                 expired_ids.append(track_id)
             elif (
                 not track.recognized
@@ -187,6 +277,7 @@ class BestShotSelector:
                 ready.append(track.best_candidate)
                 track.recognized = True
                 track.best_candidate = None
+                track.pending_candidate = None
 
         for track_id in expired_ids:
             self._tracks.pop(track_id, None)
@@ -194,35 +285,61 @@ class BestShotSelector:
         return ready
 
     def flush_all(self) -> list[BestShotCandidate]:
-        """Immediately finalize and return all pending passing best shots across active tracks."""
+        """Finalize and return all confirmed passing best shots across active tracks.
+
+        Tracks with only 1 frame or unconfirmed ``pending_candidate`` shots are never emitted.
+        """
         ready: list[BestShotCandidate] = []
         for track in self._tracks.values():
             if not track.recognized and track.best_candidate is not None:
                 ready.append(track.best_candidate)
                 track.recognized = True
                 track.best_candidate = None
+            track.pending_candidate = None
         self._tracks.clear()
         return ready
 
 
 class RecognitionCooldown:
-    """Suppresses redundant recognition events per ``(camera_id, person_id)``.
+    """Suppresses redundant recognition events per camera for known and unknown faces.
 
-    A repeat recognition for the same person on the same camera within
-    ``cooldown_s`` seconds is suppressed unless the match confidence improves.
+    - Known faces: per ``(camera_id, person_id)``, suppressed within ``cooldown_s``
+      unless match score improves.
+    - Unknown faces (``match.person_id is None``) when ``embedding`` is supplied:
+      tracks recent unknown ``(ts, embedding, quality_score)`` entries per camera within
+      ``cooldown_s``. If an active entry has cosine similarity ``>= 0.65``, suppresses
+      unless ``quality_score >= prev_quality_score + 0.08``.
     """
 
-    def __init__(self, cooldown_s: float = 30.0) -> None:
+    def __init__(
+        self,
+        cooldown_s: float = 30.0,
+        *,
+        unknown_similarity_threshold: float = 0.65,
+        unknown_quality_delta: float = 0.08,
+    ) -> None:
         self._cooldown_s = max(0.0, float(cooldown_s))
+        self._unknown_similarity_threshold = float(unknown_similarity_threshold)
+        self._unknown_quality_delta = float(unknown_quality_delta)
         self._last_seen: dict[tuple[str, str], tuple[float, float]] = {}
+        self._recent_unknowns: dict[str, list[tuple[float, NDArray[np.float32], float]]] = {}
 
     def update_cooldown(self, cooldown_s: float) -> None:
         self._cooldown_s = max(0.0, float(cooldown_s))
 
-    def should_emit(self, camera_id: str, match: Match, ts: float) -> bool:
+    def should_emit(
+        self,
+        camera_id: str,
+        match: Match,
+        ts: float,
+        *,
+        embedding: NDArray[np.float32] | None = None,
+        quality_score: float = 0.0,
+    ) -> bool:
         """Return True if this recognition event should be emitted, recording state if so."""
         if match.person_id is None:
-            return True
+            return self._should_emit_unknown(camera_id, ts, embedding, quality_score)
+
         key = (camera_id, match.person_id)
         prev = self._last_seen.get(key)
         if prev is not None:
@@ -232,7 +349,43 @@ class RecognitionCooldown:
         self._last_seen[key] = (ts, float(match.score))
         return True
 
+    def _should_emit_unknown(
+        self,
+        camera_id: str,
+        ts: float,
+        embedding: NDArray[np.float32] | None,
+        quality_score: float,
+    ) -> bool:
+        if embedding is None:
+            return True
+
+        emb = l2_normalize(embedding)
+        entries = self._recent_unknowns.get(camera_id, [])
+        active = [entry for entry in entries if (ts - entry[0]) < self._cooldown_s]
+
+        best_idx: int | None = None
+        best_sim = -1.0
+        for idx, (_prev_ts, prev_emb, _prev_q) in enumerate(active):
+            sim = float(np.dot(emb, prev_emb))
+            if sim >= self._unknown_similarity_threshold and sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+
+        if best_idx is not None:
+            _prev_ts, _prev_emb, prev_q = active[best_idx]
+            if quality_score >= prev_q + self._unknown_quality_delta - 1e-9:
+                active[best_idx] = (ts, emb, float(quality_score))
+                self._recent_unknowns[camera_id] = active
+                return True
+            self._recent_unknowns[camera_id] = active
+            return False
+
+        active.append((ts, emb, float(quality_score)))
+        self._recent_unknowns[camera_id] = active
+        return True
+
     def clear_camera(self, camera_id: str) -> None:
         keys = [k for k in self._last_seen if k[0] == camera_id]
         for key in keys:
             self._last_seen.pop(key, None)
+        self._recent_unknowns.pop(camera_id, None)
