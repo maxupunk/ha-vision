@@ -33,8 +33,10 @@ Cada cartão exibe:
 - **Nova pessoa**: digite o nome diretamente no campo inline para criar uma nova pessoa já com aquela foto como primeira amostra.
 - **Descartar**: remove o rosto da fila de triagem (ideal para visitantes ocasionais, reflexos ou falsos positivos).
 
-### Descarte em lote
-Marque as caixas de seleção dos rostos indesejados (ou use **Selecionar todos**) e clique em **Descartar selecionados** para limpar a fila rapidamente.
+### Descarte em lote, paginação e zoom
+- Marque as caixas de seleção dos rostos indesejados (ou use **Selecionar todos**) e clique em **Descartar selecionados** para limpar a fila rapidamente — sem perder o que estiver digitando em outros cartões.
+- Quando houver mais de **60 rostos** na fila, use os botões **Anterior** e **Próxima** no rodapé para navegar pelas páginas.
+- Clique em qualquer recorte de rosto, cena completa, amostra de pessoa ou prévia de câmera para abrir a imagem em **zoom (tela cheia)** (pressione `Esc` ou clique fora para fechar).
 
 ---
 
@@ -79,6 +81,8 @@ A precisão do reconhecimento depende muito mais da **qualidade** das amostras d
 ---
 
 ## 5. Aba Câmeras — Monitoramento e identificação sob demanda
+
+Você pode adicionar novas câmeras diretamente nesta aba clicando em **+ Adicionar câmera** — escolhendo entre origem **RTSP** (com suporte a placeholders de senha como `{HA_VISION_NVR_PASSWORD}`) ou uma entidade **`camera.*` do Home Assistant**, além de configurar `FPS de detecção` e `FPS facial`.
 
 Cada câmera cadastrada aparece em um cartão com:
 - **Status da câmera** (`online`, `offline`, `disabled`, `starting`, `error`) e **presença humana** (`Ocupado` / `Livre`);

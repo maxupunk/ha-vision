@@ -9,10 +9,18 @@ const TRANSLATIONS = {
     subtitle: "Detecção de Pessoas e Reconhecimento Facial Local",
     connected: "Conectado",
     disconnected: "Desconectado",
+    disconnectedBanner:
+      "Motor HA Vision desconectado. Os dados exibidos podem estar desatualizados.",
+    reconnectRefresh: "Reconectar / Atualizar",
+    pendingUpdates: "Novas atualizações disponíveis",
+    applyUpdates: "Atualizar",
     refresh: "Atualizar",
     loading: "Carregando…",
     noEntry: "Nenhuma integração HA Vision configurada ou carregada.",
     openIntegrations: "Abrir Configurações da Integração",
+    close: "Fechar",
+    confirm: "Confirmar",
+    cancel: "Cancelar",
     tabs: {
       review: "Triagem",
       people: "Pessoas",
@@ -22,6 +30,7 @@ const TRANSLATIONS = {
     review: {
       heading: "Fila de Triagem de Rostos",
       empty: "Nenhum rosto pendente de triagem no momento.",
+      emptyFiltered: "Nenhum rosto encontrado neste filtro.",
       filterPending: "Pendentes",
       filterAssigned: "Atribuídos",
       filterDiscarded: "Descartados",
@@ -35,8 +44,10 @@ const TRANSLATIONS = {
       createAndAssign: "Criar e atribuir",
       discard: "Descartar",
       deletePermanently: "Apagar",
+      confirmDeleteFace: "Apagar definitivamente?",
       viewSnapshot: "Ver cena",
       viewCrop: "Ver rosto",
+      zoomHint: "Clique para ampliar",
       unknown: "Desconhecido",
       guess: "Palpite",
       sharpness: "Nitidez",
@@ -48,9 +59,15 @@ const TRANSLATIONS = {
       assignedToast: "Rosto atribuído e índice atualizado.",
       discardedToast: "Rosto descartado.",
       bulkDiscardedToast: "{count} rosto(s) descartado(s).",
+      bulkDiscardPartialToast:
+        "{discarded} rosto(s) descartado(s), {failed} falharam.",
+      bulkDiscardFailedToast: "Falha ao descartar {failed} rosto(s).",
       deletedToast: "Rosto removido.",
       needPerson: "Selecione uma pessoa para atribuir.",
       needNewName: "Informe o nome da nova pessoa.",
+      prevPage: "Anterior",
+      nextPage: "Próxima",
+      pageRange: "{start}–{end} de {total}",
     },
     people: {
       heading: "Pessoas Cadastradas",
@@ -63,7 +80,7 @@ const TRANSLATIONS = {
       save: "Salvar",
       cancel: "Cancelar",
       delete: "Excluir",
-      confirmDelete: "Excluir {name} e todas as suas amostras de rosto?",
+      confirmDeleteInline: "Confirmar exclusão?",
       samplesCount: "{count} amostra(s)",
       showSamples: "Ver amostras",
       hideSamples: "Ocultar amostras",
@@ -78,6 +95,7 @@ const TRANSLATIONS = {
       captureNow: "Capturar agora",
       capturing: "Capturando melhor quadro… fique parado olhando para a câmera",
       deleteSample: "Remover amostra",
+      confirmDeleteSample: "Remover?",
       createdToast: "Pessoa criada com sucesso.",
       updatedToast: "Pessoa atualizada.",
       deletedToast: "Pessoa removida.",
@@ -97,6 +115,33 @@ const TRANSLATIONS = {
     cameras: {
       heading: "Câmeras Monitoradas",
       empty: "Nenhuma câmera configurada na integração.",
+      addCamera: "Adicionar câmera",
+      addCameraTitle: "Nova Câmera",
+      cameraName: "Nome da câmera",
+      cameraNamePlaceholder: "Ex.: Recepção",
+      sourceType: "Origem do vídeo",
+      sourceRtsp: "RTSP",
+      sourceHaCamera: "Câmera do HA",
+      detectUrl: "URL RTSP de detecção (sub-stream)",
+      detectUrlPlaceholder:
+        "rtsp://usuario:{HA_VISION_NVR_PASSWORD}@192.168.1.10:554/stream2",
+      recordUrl: "URL RTSP de alta resolução / rostos (opcional)",
+      recordUrlPlaceholder:
+        "rtsp://usuario:{HA_VISION_NVR_PASSWORD}@192.168.1.10:554/stream1",
+      rtspSecretTip:
+        "Dica: você pode usar placeholders como {HA_VISION_NVR_PASSWORD} na URL para manter senhas apenas nas variáveis de ambiente do motor.",
+      haCameraEntity: "Entidade camera.* do Home Assistant",
+      selectHaCamera: "Selecione uma câmera do HA…",
+      noHaCameras: "Nenhuma entidade camera.* encontrada — digite manualmente abaixo.",
+      haCameraManualPlaceholder: "Ex.: camera.portao_frente",
+      fpsLabel: "FPS de detecção",
+      faceFpsLabel: "FPS facial",
+      submitAddCamera: "Salvar câmera",
+      addingCamera: "Adicionando…",
+      cameraAddedToast: "Câmera adicionada! Sincronizando com o motor…",
+      needCameraName: "Informe o nome da câmera.",
+      needDetectUrl: "Informe a URL RTSP de detecção.",
+      needHaCameraEntity: "Selecione ou informe uma entidade camera.* válida.",
       occupied: "Pessoa presente",
       clear: "Livre",
       peopleCount: "{count} pessoa(s)",
@@ -149,7 +194,8 @@ const TRANSLATIONS = {
       retention: "Retenção da triagem",
       days: "dias",
       faces: "rostos",
-      qualityExplainerTitle: "Como funciona o filtro \"rosto o mais parado possível\"",
+      qualityExplainerTitle:
+        'Como funciona o filtro "rosto o mais parado possível"',
       qualityExplainerBody:
         "Durante a janela best-shot, o motor exige estabilidade real em 3 quadros consecutivos (parado antes, durante e depois do frame escolhido), valida a nitidez na região interna do rosto e olhos e descarta rostos pequenos, de lado (yaw), tortos (roll) ou olhando muito para baixo/cima (pitch). Apenas o quadro mais nítido e realmente parado é usado para reconhecimento ou enviado para a fila de triagem.",
       manageIntegration: "Configurar câmeras e limiares no Home Assistant",
@@ -170,6 +216,20 @@ const TRANSLATIONS = {
         "O rosto está muito de lado ou inclinado. Olhe de frente para a câmera.",
       low_confidence:
         "Baixa confiança na detecção do rosto. Melhore a iluminação e evite sombras ou contraluz.",
+      invalid_image:
+        "Não foi possível ler o arquivo de imagem. Envie uma foto JPG, PNG ou WebP válida.",
+      already_assigned:
+        "Este rosto já foi atribuído anteriormente. A lista foi atualizada.",
+      http_409:
+        "Este rosto já foi atribuído ou modificado. Atualize a lista e tente novamente.",
+      duplicate_camera: "Já existe uma câmera configurada com este nome.",
+      invalid_source_type: "Tipo de origem da câmera inválido.",
+      invalid_camera_entity:
+        "Informe uma entidade de câmera válida iniciada por camera.",
+      missing_detect_url: "Informe a URL RTSP de detecção.",
+      missing_camera_entity: "Selecione uma entidade camera.* do Home Assistant.",
+      engine_unavailable:
+        "Não foi possível conectar ao motor HA Vision no momento.",
       file_too_large: "Arquivo muito grande (limite máximo de 10 MB).",
       generic: "Ocorreu um erro ao comunicar com o HA Vision.",
     },
@@ -179,10 +239,18 @@ const TRANSLATIONS = {
     subtitle: "Local Person Detection & Face Recognition",
     connected: "Connected",
     disconnected: "Disconnected",
+    disconnectedBanner:
+      "HA Vision engine is disconnected. Displayed data may be stale.",
+    reconnectRefresh: "Reconnect / Refresh",
+    pendingUpdates: "New updates available",
+    applyUpdates: "Refresh",
     refresh: "Refresh",
     loading: "Loading…",
     noEntry: "No HA Vision integration configured or loaded.",
     openIntegrations: "Open Integration Settings",
+    close: "Close",
+    confirm: "Confirm",
+    cancel: "Cancel",
     tabs: {
       review: "Review",
       people: "People",
@@ -192,6 +260,7 @@ const TRANSLATIONS = {
     review: {
       heading: "Face Review Queue",
       empty: "No faces pending review right now.",
+      emptyFiltered: "No faces found for this filter.",
       filterPending: "Pending",
       filterAssigned: "Assigned",
       filterDiscarded: "Discarded",
@@ -205,8 +274,10 @@ const TRANSLATIONS = {
       createAndAssign: "Create & assign",
       discard: "Discard",
       deletePermanently: "Delete",
+      confirmDeleteFace: "Delete permanently?",
       viewSnapshot: "Snapshot",
       viewCrop: "Face crop",
+      zoomHint: "Click to zoom",
       unknown: "Unknown",
       guess: "Best guess",
       sharpness: "Sharpness",
@@ -218,9 +289,14 @@ const TRANSLATIONS = {
       assignedToast: "Face assigned and recognition index updated.",
       discardedToast: "Face discarded.",
       bulkDiscardedToast: "Discarded {count} face(s).",
+      bulkDiscardPartialToast: "Discarded {discarded} face(s), {failed} failed.",
+      bulkDiscardFailedToast: "Failed to discard {failed} face(s).",
       deletedToast: "Face deleted.",
       needPerson: "Please select a person to assign.",
       needNewName: "Please enter a name for the new person.",
+      prevPage: "Previous",
+      nextPage: "Next",
+      pageRange: "{start}–{end} of {total}",
     },
     people: {
       heading: "Registered People",
@@ -233,7 +309,7 @@ const TRANSLATIONS = {
       save: "Save",
       cancel: "Cancel",
       delete: "Delete",
-      confirmDelete: "Delete {name} and all their face samples?",
+      confirmDeleteInline: "Confirm delete?",
       samplesCount: "{count} sample(s)",
       showSamples: "Samples",
       hideSamples: "Hide samples",
@@ -248,6 +324,7 @@ const TRANSLATIONS = {
       captureNow: "Capture now",
       capturing: "Capturing best shot… stay still looking at the camera",
       deleteSample: "Remove sample",
+      confirmDeleteSample: "Remove?",
       createdToast: "Person created.",
       updatedToast: "Person updated.",
       deletedToast: "Person deleted.",
@@ -267,6 +344,33 @@ const TRANSLATIONS = {
     cameras: {
       heading: "Monitored Cameras",
       empty: "No cameras configured in the integration.",
+      addCamera: "Add camera",
+      addCameraTitle: "Add Camera",
+      cameraName: "Camera name",
+      cameraNamePlaceholder: "e.g. Front Door",
+      sourceType: "Video source",
+      sourceRtsp: "RTSP",
+      sourceHaCamera: "HA Camera",
+      detectUrl: "Detection RTSP URL (sub-stream)",
+      detectUrlPlaceholder:
+        "rtsp://user:{HA_VISION_NVR_PASSWORD}@192.168.1.10:554/stream2",
+      recordUrl: "High-res / face RTSP URL (optional)",
+      recordUrlPlaceholder:
+        "rtsp://user:{HA_VISION_NVR_PASSWORD}@192.168.1.10:554/stream1",
+      rtspSecretTip:
+        "Tip: you can use placeholders like {HA_VISION_NVR_PASSWORD} in URLs so secrets stay in the engine environment.",
+      haCameraEntity: "Home Assistant camera.* entity",
+      selectHaCamera: "Select an HA camera…",
+      noHaCameras: "No camera.* entities found — enter an entity ID below.",
+      haCameraManualPlaceholder: "e.g. camera.front_door",
+      fpsLabel: "Detection FPS",
+      faceFpsLabel: "Face FPS",
+      submitAddCamera: "Save camera",
+      addingCamera: "Adding…",
+      cameraAddedToast: "Camera added! Syncing with the engine…",
+      needCameraName: "Please enter a camera name.",
+      needDetectUrl: "Please enter the detection RTSP URL.",
+      needHaCameraEntity: "Please select or enter a valid camera.* entity.",
       occupied: "Person detected",
       clear: "Clear",
       peopleCount: "{count} person(s)",
@@ -340,6 +444,19 @@ const TRANSLATIONS = {
         "The face angle is too turned or tilted. Look straight at the camera.",
       low_confidence:
         "Face detection confidence was too low. Improve lighting and avoid backlighting.",
+      invalid_image:
+        "Could not read the uploaded image. Please use a valid JPG, PNG, or WebP photo.",
+      already_assigned:
+        "This face was already assigned. The queue has been refreshed.",
+      http_409:
+        "This face was already assigned or modified. Refresh and try again.",
+      duplicate_camera: "A camera with this name already exists.",
+      invalid_source_type: "Invalid camera source type.",
+      invalid_camera_entity:
+        "Please enter a valid camera entity starting with camera.",
+      missing_detect_url: "Please provide the detection RTSP URL.",
+      missing_camera_entity: "Please select a Home Assistant camera.* entity.",
+      engine_unavailable: "Unable to reach the HA Vision engine right now.",
       file_too_large: "File is too large (10 MB maximum).",
       generic: "An error occurred while communicating with HA Vision.",
     },
@@ -368,7 +485,11 @@ function formatNumber(val, digits = 0) {
 }
 
 const SIGNED_URL_CACHE_TTL_MS = 10 * 60 * 1000;
+const VISIBILITY_REFRESH_THRESHOLD_MS = 9 * 60 * 1000;
+const IMAGE_ERROR_REFRESH_THROTTLE_MS = 10 * 1000;
 const LIVE_SNAPSHOT_INTERVAL_MS = 10 * 1000;
+const FACES_PAGE_SIZE = 60;
+const INLINE_CONFIRM_TTL_MS = 8 * 1000;
 
 class HaVisionPanel extends HTMLElement {
   constructor() {
@@ -393,6 +514,9 @@ class HaVisionPanel extends HTMLElement {
     this._faceStatusFilter = "pending";
     this._faces = [];
     this._facesTotal = 0;
+    this._pendingFacesTotal = 0;
+    this._facesLimit = FACES_PAGE_SIZE;
+    this._facesOffset = 0;
     this._selectedFaces = new Set();
     this._snapshotVisible = new Set();
 
@@ -405,12 +529,27 @@ class HaVisionPanel extends HTMLElement {
     this._capturingPersonId = null;
 
     // Camera state & flicker-free image caches
+    this._showAddCameraForm = false;
+    this._addCameraSourceType = "rtsp";
+    this._addCameraDraft = {};
     this._identifyingCameras = new Set();
     this._identifyResults = {};
     this._imgUrlCache = new Map();
     this._liveSnapshotBlobUrls = new Map();
     this._refreshingSnapshots = new Set();
     this._liveSnapshotTimer = null;
+
+    // Non-destructive UX state (deferred updates, busy locks, inline confirm, lightbox)
+    this._hasPendingUpdate = false;
+    this._busyActions = new Set();
+    this._confirmKey = null;
+    this._confirmTimer = null;
+    this._lightbox = null;
+
+    // Expired signed-URL recovery
+    this._hiddenSince = null;
+    this._lastImageErrorRefreshAt = 0;
+    this._recoveringUrls = false;
 
     // Feedback toast
     this._toast = null;
@@ -425,6 +564,7 @@ class HaVisionPanel extends HTMLElement {
     this._initialized = false;
 
     this._onVisibilityChange = () => this._handleVisibilityChange();
+    this._onKeyDown = (ev) => this._handleKeyDown(ev);
   }
 
   set hass(hass) {
@@ -461,15 +601,19 @@ class HaVisionPanel extends HTMLElement {
 
   connectedCallback() {
     document.addEventListener("visibilitychange", this._onVisibilityChange);
+    window.addEventListener("keydown", this._onKeyDown);
     this._render();
     if (this._hass && !this._initialized) {
       this._bootstrap();
+    } else if (this._hass && this._entryId && !this._unsubscribe) {
+      this._ensureSubscription();
     }
     this._syncLiveSnapshotTimer();
   }
 
   disconnectedCallback() {
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    window.removeEventListener("keydown", this._onKeyDown);
     this._stopLiveSnapshotTimer();
     this._revokeAllLiveSnapshotBlobUrls();
     this._cleanupSubscription();
@@ -481,6 +625,10 @@ class HaVisionPanel extends HTMLElement {
     if (this._toastTimer) {
       clearTimeout(this._toastTimer);
       this._toastTimer = null;
+    }
+    if (this._confirmTimer) {
+      clearTimeout(this._confirmTimer);
+      this._confirmTimer = null;
     }
   }
 
@@ -519,12 +667,23 @@ class HaVisionPanel extends HTMLElement {
   }
 
   _errorMessage(err, fallbackReason = null) {
-    const reason = fallbackReason || err?.reason || err?.code;
-    if (reason && this._t.errors[reason]) {
-      return this._t.errors[reason];
+    const candidates = [fallbackReason, err?.reason, err?.code];
+    for (const key of candidates) {
+      if (key && this._t.errors[key]) {
+        return this._t.errors[key];
+      }
     }
-    if (typeof err === "string" && err) return err;
-    return err?.message || err?.error || this._t.errors.generic;
+    const rawMsg =
+      typeof err === "string"
+        ? err
+        : err?.message || err?.error || "";
+    if (/already[\s_]?assigned/i.test(rawMsg)) {
+      return this._t.errors.already_assigned;
+    }
+    if (/invalid[\s_]?image/i.test(rawMsg)) {
+      return this._t.errors.invalid_image;
+    }
+    return rawMsg || this._t.errors.generic;
   }
 
   _showToast(message, kind = "info") {
@@ -549,7 +708,212 @@ class HaVisionPanel extends HTMLElement {
     )}" role="status">${escapeHtml(this._toast.message)}</div>`;
   }
 
-  // ---- Stable Image URL Cache & Flicker-Free Preloader ----
+  // ---- Non-Destructive Background Update Guard ----
+
+  _isUserInteracting() {
+    const root = this.shadowRoot;
+    if (!root) return false;
+    if (this._lightbox || this._editingPersonId || this._showAddCameraForm || this._confirmKey) {
+      return true;
+    }
+    const active = root.activeElement;
+    if (active) {
+      const tag = active.tagName;
+      if (tag === "SELECT" || tag === "TEXTAREA") return true;
+      if (tag === "INPUT") {
+        const type = (active.getAttribute("type") || "text").toLowerCase();
+        if (type !== "checkbox" && type !== "radio" && type !== "button" && type !== "submit") {
+          return true;
+        }
+      }
+    }
+    for (const input of root.querySelectorAll(".new-person-input")) {
+      if (input.value && input.value.trim().length > 0) return true;
+    }
+    for (const sel of root.querySelectorAll(".assign-select")) {
+      if (sel.value) return true;
+    }
+    const createName = root.querySelector('#create-person-form input[name="name"]');
+    if (createName && createName.value && createName.value.trim().length > 0) {
+      return true;
+    }
+    return false;
+  }
+
+  _requestBackgroundRender() {
+    if (this._isUserInteracting()) {
+      this._hasPendingUpdate = true;
+      this._renderUpdateBanner();
+      this._patchHeaderAndTabsDom();
+      this._renderConnBanner();
+      return;
+    }
+    this._hasPendingUpdate = false;
+    this._render();
+  }
+
+  _renderUpdateBanner() {
+    const host = this.shadowRoot?.getElementById("update-banner-host");
+    if (!host) return;
+    if (!this._hasPendingUpdate) {
+      host.innerHTML = "";
+      return;
+    }
+    const t = this._t;
+    host.innerHTML = `
+      <div class="update-pill" role="status">
+        <span>${escapeHtml(t.pendingUpdates)}</span>
+        <button type="button" class="btn btn-primary btn-sm" data-action="apply-pending-updates">${escapeHtml(
+          t.applyUpdates
+        )}</button>
+      </div>
+    `;
+    const btn = host.querySelector('[data-action="apply-pending-updates"]');
+    if (btn) {
+      btn.addEventListener("click", () => {
+        this._hasPendingUpdate = false;
+        this._render();
+      });
+    }
+  }
+
+  _renderConnBanner() {
+    const host = this.shadowRoot?.getElementById("conn-banner-host");
+    if (!host) return;
+    if (!this._entryId || this._connected || this._loading) {
+      host.innerHTML = "";
+      return;
+    }
+    const t = this._t;
+    host.innerHTML = `
+      <div class="conn-banner" role="alert">
+        <span>${escapeHtml(t.disconnectedBanner)}</span>
+        <button type="button" class="btn btn-sm" data-action="reconnect-refresh">${escapeHtml(
+          t.reconnectRefresh
+        )}</button>
+      </div>
+    `;
+    const btn = host.querySelector('[data-action="reconnect-refresh"]');
+    if (btn) {
+      btn.addEventListener("click", async () => {
+        await this._loadAll();
+      });
+    }
+  }
+
+  // ---- Busy Action Locks (Double-Submit Prevention) ----
+
+  async _withBusy(key, fn) {
+    if (this._busyActions.has(key)) return false;
+    this._busyActions.add(key);
+    this._syncBusyButtonsDom();
+    try {
+      return await fn();
+    } finally {
+      this._busyActions.delete(key);
+      this._syncBusyButtonsDom();
+    }
+  }
+
+  _syncBusyButtonsDom() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    root.querySelectorAll("[data-busy-key]").forEach((el) => {
+      const key = el.dataset.busyKey;
+      const staticDisabled = el.dataset.staticDisabled === "true";
+      const busy = this._busyActions.has(key);
+      el.disabled = staticDisabled || busy;
+      el.classList.toggle("is-busy", busy);
+    });
+  }
+
+  // ---- Inline Confirmation (Non-Blocking, Zero window.confirm) ----
+
+  _setConfirmKey(key) {
+    if (this._confirmTimer) {
+      clearTimeout(this._confirmTimer);
+      this._confirmTimer = null;
+    }
+    this._confirmKey = key;
+    if (key) {
+      this._confirmTimer = setTimeout(() => {
+        if (this._confirmKey === key) {
+          this._confirmKey = null;
+          this._confirmTimer = null;
+          this._render();
+        }
+      }, INLINE_CONFIRM_TTL_MS);
+    }
+    this._render();
+  }
+
+  // ---- Photo Lightbox / Zoom Modal ----
+
+  _openLightbox(src, caption = "", subcaption = "") {
+    if (!src) return;
+    this._lightbox = { src, caption, subcaption };
+    this._renderLightbox();
+  }
+
+  _closeLightbox() {
+    if (!this._lightbox) return;
+    this._lightbox = null;
+    this._renderLightbox();
+    if (this._hasPendingUpdate && !this._isUserInteracting()) {
+      this._hasPendingUpdate = false;
+      this._render();
+    }
+  }
+
+  _handleKeyDown(ev) {
+    if (ev.key === "Escape" && this._lightbox) {
+      ev.preventDefault();
+      this._closeLightbox();
+    }
+  }
+
+  _renderLightbox() {
+    const host = this.shadowRoot?.getElementById("lightbox-host");
+    if (!host) return;
+    if (!this._lightbox) {
+      host.innerHTML = "";
+      return;
+    }
+    const { src, caption, subcaption } = this._lightbox;
+    host.innerHTML = `
+      <div class="lightbox-backdrop" role="dialog" aria-modal="true" aria-label="${escapeHtml(
+        caption || this._t.title
+      )}">
+        <div class="lightbox-dialog">
+          <div class="lightbox-header">
+            <div class="lightbox-caption">
+              ${caption ? `<strong>${escapeHtml(caption)}</strong>` : ""}
+              ${subcaption ? `<span class="lightbox-sub">${escapeHtml(subcaption)}</span>` : ""}
+            </div>
+            <button type="button" class="lightbox-close" data-action="close-lightbox" aria-label="${escapeHtml(
+              this._t.close
+            )}">&times;</button>
+          </div>
+          <div class="lightbox-body">
+            <img src="${escapeHtml(src)}" alt="${escapeHtml(caption || this._t.title)}" />
+          </div>
+        </div>
+      </div>
+    `;
+    const backdrop = host.querySelector(".lightbox-backdrop");
+    const closeBtn = host.querySelector('[data-action="close-lightbox"]');
+    if (backdrop) {
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop) this._closeLightbox();
+      });
+    }
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => this._closeLightbox());
+      closeBtn.focus();
+    }
+  }
+
+  // ---- Stable Image URL Cache, Flicker-Free Preloader & Expired-URL Recovery ----
 
   _getStableCameraUrl(cameraId, kind, ts, freshUrl) {
     const cacheKey = `${cameraId}:${kind}`;
@@ -568,6 +932,47 @@ class HaVisionPanel extends HTMLElement {
       expiresAt: now + SIGNED_URL_CACHE_TTL_MS,
     });
     return freshUrl;
+  }
+
+  _evictImageCacheForSlot(slot) {
+    if (!slot) return;
+    const card = slot.closest(".camera-card");
+    const cameraId = card?.dataset.cameraId;
+    const slotKind = slot.dataset.slot;
+    if (cameraId && slotKind) {
+      this._imgUrlCache.delete(`${cameraId}:${slotKind}`);
+    }
+    delete slot.dataset.currentUrl;
+  }
+
+  async _triggerExpiredUrlRecovery() {
+    if (!this._entryId || !this._hass || this._recoveringUrls) return;
+    const now = Date.now();
+    if (now - this._lastImageErrorRefreshAt < IMAGE_ERROR_REFRESH_THROTTLE_MS) {
+      return;
+    }
+    this._lastImageErrorRefreshAt = now;
+    this._recoveringUrls = true;
+    this._imgUrlCache.clear();
+    try {
+      const tasks = [this._fetchInfo()];
+      if (this._activeTab === "review") {
+        tasks.push(this._loadFaces(false));
+      } else if (this._activeTab === "people" && this._expandedPeople.size > 0) {
+        tasks.push(this._reloadExpandedSamples());
+      }
+      await Promise.all(tasks);
+      this._patchHeaderAndTabsDom();
+      this._renderConnBanner();
+      if (this._activeTab === "cameras") {
+        this._patchCamerasDom();
+        this._syncLiveSnapshotTimer();
+      } else if (this._activeTab === "review" || this._activeTab === "people") {
+        this._requestBackgroundRender();
+      }
+    } finally {
+      this._recoveringUrls = false;
+    }
   }
 
   _revokeLiveSnapshotBlobUrl(cameraId) {
@@ -594,7 +999,25 @@ class HaVisionPanel extends HTMLElement {
     return null;
   }
 
-  _syncImageSlot(slot, url, altText, emptyLabel) {
+  _attachZoomClick(img, caption, subcaption = "") {
+    if (!img) return;
+    img.classList.add("zoomable");
+    img.dataset.lightboxCaption = caption || "";
+    img.dataset.lightboxSubcaption = subcaption || "";
+    if (!img.dataset.zoomBound) {
+      img.dataset.zoomBound = "1";
+      img.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._openLightbox(
+          img.currentSrc || img.src,
+          img.dataset.lightboxCaption || img.alt || "",
+          img.dataset.lightboxSubcaption || ""
+        );
+      });
+    }
+  }
+
+  _syncImageSlot(slot, url, altText, emptyLabel, lightboxCaption = "") {
     if (!slot) return;
     if (!url) {
       slot.dataset.loadSeq = String((Number(slot.dataset.loadSeq) || 0) + 1);
@@ -627,22 +1050,61 @@ class HaVisionPanel extends HTMLElement {
       }
       img.alt = altText;
       img.src = url;
+      this._attachZoomClick(img, lightboxCaption || altText);
       slot.dataset.currentUrl = url;
     };
     pre.onerror = () => {
       if (!slot.isConnected || slot.dataset.loadSeq !== seq) return;
+      this._evictImageCacheForSlot(slot);
       if (!slot.querySelector("img")) {
         const ph = document.createElement("div");
         ph.className = "img-placeholder";
         ph.textContent = emptyLabel;
         slot.replaceChildren(ph);
       }
+      if (url.includes("/api/ha_vision/image/")) {
+        this._triggerExpiredUrlRecovery();
+      }
     };
     pre.src = url;
   }
 
-  _handleVisibilityChange() {
+  async _handleVisibilityChange() {
+    if (document.visibilityState === "hidden") {
+      this._hiddenSince = Date.now();
+      this._stopLiveSnapshotTimer();
+      return;
+    }
+    const hiddenMs = this._hiddenSince ? Date.now() - this._hiddenSince : 0;
+    this._hiddenSince = null;
     this._syncLiveSnapshotTimer();
+
+    if (hiddenMs > VISIBILITY_REFRESH_THRESHOLD_MS && this._entryId && this._hass) {
+      this._imgUrlCache.clear();
+      if (!this._unsubscribe) {
+        await this._ensureSubscription();
+      }
+      const tasks = [this._fetchInfo()];
+      if (this._activeTab === "review") {
+        tasks.push(this._loadFaces(false));
+      } else {
+        tasks.push(this._refreshPendingFacesCount());
+      }
+      if (this._expandedPeople.size > 0) {
+        tasks.push(this._reloadExpandedSamples());
+      }
+      await Promise.all(tasks);
+      this._patchHeaderAndTabsDom();
+      this._renderConnBanner();
+      if (this._activeTab === "cameras") {
+        this._patchCamerasDom();
+        this._refreshAllOnlineLiveSnapshots();
+      } else {
+        this._requestBackgroundRender();
+      }
+    } else if (this._activeTab === "cameras") {
+      this._refreshAllOnlineLiveSnapshots();
+    }
   }
 
   _syncLiveSnapshotTimer() {
@@ -743,6 +1205,10 @@ class HaVisionPanel extends HTMLElement {
               slot.replaceChildren(img);
             }
             img.src = nextUrl;
+            this._attachZoomClick(
+              img,
+              `${cam.name} — ${this._t.cameras.liveSnapshot}`
+            );
             slot.dataset.currentUrl = nextUrl;
             if (isBlob) {
               const prevBlob = this._liveSnapshotBlobUrls.get(cameraId);
@@ -777,7 +1243,6 @@ class HaVisionPanel extends HTMLElement {
   async _bootstrap() {
     this._initialized = true;
     await this._loadAll();
-    await this._ensureSubscription();
   }
 
   async _callWS(payload) {
@@ -794,13 +1259,17 @@ class HaVisionPanel extends HTMLElement {
   async _loadAll() {
     if (!this._hass) return;
     this._loading = true;
+    this._hasPendingUpdate = false;
     this._render();
     try {
       const info = await this._hass.callWS({ type: "ha_vision/info" });
       this._applyInfoPayload(info);
       if (this._entryId) {
-        await this._loadFaces(false);
-        await this._reloadExpandedSamples();
+        const tasks = [this._loadFaces(false), this._reloadExpandedSamples()];
+        if (this._faceStatusFilter !== "pending") {
+          tasks.push(this._refreshPendingFacesCount());
+        }
+        await Promise.all(tasks);
       }
     } catch (err) {
       this._entryId = null;
@@ -808,6 +1277,9 @@ class HaVisionPanel extends HTMLElement {
       this._showToast(this._errorMessage(err), "error");
     } finally {
       this._loading = false;
+      if (this._entryId && !this._unsubscribe) {
+        await this._ensureSubscription();
+      }
       this._render();
       this._syncLiveSnapshotTimer();
     }
@@ -823,6 +1295,21 @@ class HaVisionPanel extends HTMLElement {
     this._haPersons = Array.isArray(info.ha_persons) ? info.ha_persons : [];
   }
 
+  _upsertCameraState(camObj) {
+    if (!camObj || !camObj.id) return false;
+    const idx = this._cameras.findIndex((c) => c.id === camObj.id);
+    if (idx >= 0) {
+      this._cameras = [
+        ...this._cameras.slice(0, idx),
+        camObj,
+        ...this._cameras.slice(idx + 1),
+      ];
+      return true;
+    }
+    this._cameras = [...this._cameras, camObj];
+    return true;
+  }
+
   async _fetchInfo() {
     if (!this._hass) return false;
     try {
@@ -835,30 +1322,74 @@ class HaVisionPanel extends HTMLElement {
     }
   }
 
-  async _refreshInfoOnly({ patchIfCameras = false } = {}) {
+  async _refreshInfoOnly({ patchIfCameras = false, background = false } = {}) {
     const ok = await this._fetchInfo();
     if (!ok) return;
     if (patchIfCameras && this._activeTab === "cameras") {
       this._patchHeaderAndTabsDom();
+      this._renderConnBanner();
       this._patchCamerasDom();
       this._syncLiveSnapshotTimer();
       return;
     }
-    this._render();
+    if (background) {
+      this._requestBackgroundRender();
+    } else {
+      this._hasPendingUpdate = false;
+      this._render();
+    }
     this._syncLiveSnapshotTimer();
   }
 
-  async _loadFaces(renderAfter = true) {
+  async _refreshPendingFacesCount() {
     if (!this._entryId) return;
     try {
       const res = await this._callWS({
         type: "ha_vision/faces/list",
-        status: this._faceStatusFilter,
-        limit: 60,
+        status: "pending",
+        limit: 1,
         offset: 0,
       });
-      this._faces = Array.isArray(res.items) ? res.items : [];
-      this._facesTotal = typeof res.total === "number" ? res.total : this._faces.length;
+      if (typeof res.total === "number") {
+        this._pendingFacesTotal = res.total;
+      }
+    } catch {
+      // Non-critical badge refresh failure.
+    }
+  }
+
+  async _loadFaces(renderAfter = true, { background = false } = {}) {
+    if (!this._entryId) return;
+    try {
+      let res = await this._callWS({
+        type: "ha_vision/faces/list",
+        status: this._faceStatusFilter,
+        limit: this._facesLimit,
+        offset: this._facesOffset,
+      });
+      let items = Array.isArray(res.items) ? res.items : [];
+      let total = typeof res.total === "number" ? res.total : items.length;
+
+      // If current page became empty after deletions/discards, clamp to last valid page
+      if (this._facesOffset > 0 && items.length === 0 && total > 0) {
+        this._facesOffset =
+          Math.floor((total - 1) / this._facesLimit) * this._facesLimit;
+        res = await this._callWS({
+          type: "ha_vision/faces/list",
+          status: this._faceStatusFilter,
+          limit: this._facesLimit,
+          offset: this._facesOffset,
+        });
+        items = Array.isArray(res.items) ? res.items : [];
+        total = typeof res.total === "number" ? res.total : items.length;
+      }
+
+      this._faces = items;
+      this._facesTotal = total;
+      if (this._faceStatusFilter === "pending") {
+        this._pendingFacesTotal = total;
+      }
+
       const validIds = new Set(this._faces.map((f) => f.id));
       for (const id of Array.from(this._selectedFaces)) {
         if (!validIds.has(id)) this._selectedFaces.delete(id);
@@ -866,7 +1397,14 @@ class HaVisionPanel extends HTMLElement {
     } catch (err) {
       this._showToast(this._errorMessage(err), "error");
     }
-    if (renderAfter) this._render();
+    if (renderAfter) {
+      if (background) {
+        this._requestBackgroundRender();
+      } else {
+        this._hasPendingUpdate = false;
+        this._render();
+      }
+    }
   }
 
   async _loadSamples(personId, renderAfter = true) {
@@ -876,11 +1414,16 @@ class HaVisionPanel extends HTMLElement {
         type: "ha_vision/samples/list",
         person_id: personId,
       });
-      this._samplesByPerson[personId] = Array.isArray(res.samples) ? res.samples : [];
+      this._samplesByPerson[personId] = Array.isArray(res.samples)
+        ? res.samples
+        : [];
     } catch (err) {
       this._showToast(this._errorMessage(err), "error");
     }
-    if (renderAfter) this._render();
+    if (renderAfter) {
+      this._hasPendingUpdate = false;
+      this._render();
+    }
   }
 
   async _reloadExpandedSamples() {
@@ -922,10 +1465,29 @@ class HaVisionPanel extends HTMLElement {
 
   _handleLiveEvent(event) {
     const kind = event?.event;
+
+    // Direct pushed camera_state payload: update in-memory with ZERO extra HTTP round-trips!
+    if (kind === "camera_state" && event.camera && typeof event.camera === "object") {
+      this._upsertCameraState(event.camera);
+      this._patchHeaderAndTabsDom();
+      if (this._activeTab === "cameras") {
+        this._patchCamerasDom();
+        this._syncLiveSnapshotTimer();
+      } else if (this._activeTab === "settings") {
+        const sig = this._computeSettingsSignature();
+        if (sig !== this._lastSettingsSignature) {
+          this._requestBackgroundRender();
+        }
+      }
+      return;
+    }
+
     if (kind === "connection_changed" && typeof event.connected === "boolean") {
       this._connected = event.connected;
       this._patchHeaderAndTabsDom();
+      this._renderConnBanner();
     }
+
     if (kind) {
       this._pendingEvents.add(kind);
     }
@@ -945,10 +1507,18 @@ class HaVisionPanel extends HTMLElement {
       }
 
       if (events.has("faces_changed")) {
-        await this._loadFaces(false);
+        if (this._activeTab === "review") {
+          await this._loadFaces(false);
+          if (this._faceStatusFilter !== "pending") {
+            await this._refreshPendingFacesCount();
+          }
+        } else {
+          await this._refreshPendingFacesCount();
+        }
       }
 
       this._patchHeaderAndTabsDom();
+      this._renderConnBanner();
 
       if (events.has("camera_state") || events.has("connection_changed")) {
         if (this._activeTab === "cameras" && infoFetched) {
@@ -957,7 +1527,7 @@ class HaVisionPanel extends HTMLElement {
         } else if (this._activeTab === "settings" && infoFetched) {
           const sig = this._computeSettingsSignature();
           if (sig !== this._lastSettingsSignature) {
-            this._render();
+            this._requestBackgroundRender();
           }
         }
       }
@@ -967,12 +1537,12 @@ class HaVisionPanel extends HTMLElement {
           if (this._expandedPeople.size > 0) {
             await this._reloadExpandedSamples();
           }
-          this._render();
+          this._requestBackgroundRender();
         } else if (this._activeTab === "review") {
-          this._render();
+          this._requestBackgroundRender();
         }
       } else if (events.has("faces_changed") && this._activeTab === "review") {
-        this._render();
+        this._requestBackgroundRender();
       }
     }, 350);
   }
@@ -1003,7 +1573,7 @@ class HaVisionPanel extends HTMLElement {
     }
 
     const badgeByTab = {
-      review: this._facesTotal > 0 ? this._facesTotal : null,
+      review: this._pendingFacesTotal > 0 ? this._pendingFacesTotal : null,
       people: this._persons.length || null,
       cameras: this._cameras.length || null,
       settings: null,
@@ -1025,6 +1595,75 @@ class HaVisionPanel extends HTMLElement {
         }
       }
     });
+  }
+
+  // ---- In-place Review DOM Patchers (No Shadow DOM Wipe!) ----
+
+  _patchReviewSelectionDom() {
+    const root = this.shadowRoot;
+    if (!root || this._activeTab !== "review") return;
+    const t = this._t.review;
+    const selectedCount = this._selectedFaces.size;
+    const allSelected =
+      this._faces.length > 0 && selectedCount === this._faces.length;
+
+    const selectAllBtn = root.querySelector('[data-action="toggle-select-all"]');
+    if (selectAllBtn) {
+      selectAllBtn.textContent = allSelected ? t.clearSelection : t.selectAll;
+    }
+
+    const bulkBtn = root.querySelector('[data-action="bulk-discard"]');
+    if (bulkBtn) {
+      bulkBtn.hidden = selectedCount === 0;
+      bulkBtn.textContent = `${t.bulkDiscard} (${selectedCount})`;
+    }
+  }
+
+  _patchFaceSnapshotInPlace(faceId) {
+    const root = this.shadowRoot;
+    if (!root || this._activeTab !== "review") return;
+    const face = this._faces.find((f) => f.id === faceId);
+    if (!face) return;
+
+    let card = null;
+    for (const el of root.querySelectorAll(".face-card")) {
+      if (el.dataset.faceId === faceId) {
+        card = el;
+        break;
+      }
+    }
+    if (!card) return;
+
+    const t = this._t.review;
+    const showSnap = this._snapshotVisible.has(faceId) && Boolean(face.snapshot_url);
+    const imgUrl = showSnap ? face.snapshot_url : face.image_url;
+    const media = card.querySelector(".face-media");
+    const toggleBtn = card.querySelector('[data-action="toggle-snap"]');
+
+    if (toggleBtn) {
+      toggleBtn.textContent = showSnap ? t.viewCrop : t.viewSnapshot;
+    }
+    if (media && imgUrl) {
+      let img = media.querySelector("img");
+      if (!img) {
+        const ph = media.querySelector(".img-placeholder");
+        img = document.createElement("img");
+        img.loading = "lazy";
+        this._bindSingleImageError(img);
+        if (ph) {
+          ph.replaceWith(img);
+        } else {
+          media.appendChild(img);
+        }
+      }
+      const caption = `${this._cameraName(face.camera_id)} — ${
+        showSnap ? t.viewSnapshot : t.viewCrop
+      }`;
+      const subcaption = this._formatTime(face.ts);
+      img.alt = caption;
+      img.src = imgUrl;
+      this._attachZoomClick(img, caption, subcaption);
+    }
   }
 
   _buildIdentifyResultHtml(camId) {
@@ -1072,7 +1711,7 @@ class HaVisionPanel extends HTMLElement {
 
     const grid = root.querySelector(".cameras-grid");
     if (!grid) {
-      if (this._cameras.length > 0) this._render();
+      if (this._cameras.length > 0) this._requestBackgroundRender();
       return;
     }
 
@@ -1084,7 +1723,7 @@ class HaVisionPanel extends HTMLElement {
       existingIds.length !== nextIds.length ||
       existingIds.some((id, idx) => id !== nextIds[idx])
     ) {
-      this._render();
+      this._requestBackgroundRender();
       return;
     }
 
@@ -1162,7 +1801,7 @@ class HaVisionPanel extends HTMLElement {
         }
       }
 
-      // Live snapshot slot: keep current live image untouched while online; only load when coming online or clear when offline
+      // Live snapshot slot: keep current live image untouched while online
       const snapshotSlot = card.querySelector('[data-slot="snapshot"]');
       const liveDot = card.querySelector(".live-dot");
       if (liveDot) {
@@ -1179,14 +1818,16 @@ class HaVisionPanel extends HTMLElement {
             snapshotSlot,
             null,
             t.liveSnapshot,
-            t.offlineNoPreview
+            t.offlineNoPreview,
+            `${cam.name} — ${t.liveSnapshot}`
           );
         } else if (!snapshotSlot.dataset.currentUrl) {
           this._syncImageSlot(
             snapshotSlot,
             cam.snapshot_url,
             t.liveSnapshot,
-            t.offlineNoPreview
+            t.offlineNoPreview,
+            `${cam.name} — ${t.liveSnapshot}`
           );
         }
       }
@@ -1199,7 +1840,13 @@ class HaVisionPanel extends HTMLElement {
         cam.last_person_ts ?? null,
         cam.last_person_url || null
       );
-      this._syncImageSlot(personSlot, personUrl, t.latestPerson, t.noImage);
+      this._syncImageSlot(
+        personSlot,
+        personUrl,
+        t.latestPerson,
+        t.noImage,
+        `${cam.name} — ${t.latestPerson}`
+      );
 
       // Last face slot (cached by capture timestamp, zero-404 when null)
       const faceSlot = card.querySelector('[data-slot="face"]');
@@ -1210,7 +1857,13 @@ class HaVisionPanel extends HTMLElement {
         faceTs,
         cam.last_face_url || null
       );
-      this._syncImageSlot(faceSlot, faceUrl, t.latestFace, t.noImage);
+      this._syncImageSlot(
+        faceSlot,
+        faceUrl,
+        t.latestFace,
+        t.noImage,
+        `${cam.name} — ${t.latestFace}`
+      );
 
       // Identify button & results
       const idBtn = card.querySelector('[data-action="identify-camera"]');
@@ -1236,6 +1889,17 @@ class HaVisionPanel extends HTMLElement {
     return cam ? cam.name : cameraId;
   }
 
+  _getHaCameraEntities() {
+    const states = this._hass?.states || {};
+    return Object.values(states)
+      .filter((s) => s && typeof s.entity_id === "string" && s.entity_id.startsWith("camera."))
+      .map((s) => ({
+        entity_id: s.entity_id,
+        name: s.attributes?.friendly_name || s.entity_id,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   _navigateToIntegration() {
     const target = "/config/integrations/integration/ha_vision";
     window.history.pushState(null, "", target);
@@ -1245,60 +1909,117 @@ class HaVisionPanel extends HTMLElement {
   // ---- Review Actions ----
 
   async _assignFace(faceId, { personId = null, newPersonName = null }) {
-    try {
-      const payload = { type: "ha_vision/faces/assign", face_id: faceId };
-      if (personId) payload.person_id = personId;
-      if (newPersonName) payload.new_person_name = newPersonName;
-      await this._callWS(payload);
-      this._selectedFaces.delete(faceId);
-      this._showToast(this._t.review.assignedToast, "success");
-      await this._refreshInfoOnly();
-      await this._loadFaces(true);
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
+    await this._withBusy(`face:${faceId}`, async () => {
+      try {
+        const payload = { type: "ha_vision/faces/assign", face_id: faceId };
+        if (personId) payload.person_id = personId;
+        if (newPersonName) payload.new_person_name = newPersonName;
+        await this._callWS(payload);
+        this._selectedFaces.delete(faceId);
+        this._confirmKey = null;
+        this._showToast(this._t.review.assignedToast, "success");
+        await this._fetchInfo();
+        await this._loadFaces(false);
+        if (this._faceStatusFilter !== "pending") {
+          await this._refreshPendingFacesCount();
+        }
+        this._hasPendingUpdate = false;
+        this._render();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+        if (err?.code === "already_assigned" || err?.code === "http_409") {
+          await this._loadFaces(true);
+        }
+      }
+    });
   }
 
   async _discardFace(faceId) {
-    try {
-      await this._callWS({ type: "ha_vision/faces/discard", face_id: faceId });
-      this._selectedFaces.delete(faceId);
-      this._showToast(this._t.review.discardedToast, "info");
-      await this._loadFaces(true);
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
+    await this._withBusy(`face:${faceId}`, async () => {
+      try {
+        await this._callWS({ type: "ha_vision/faces/discard", face_id: faceId });
+        this._selectedFaces.delete(faceId);
+        this._confirmKey = null;
+        this._showToast(this._t.review.discardedToast, "info");
+        await this._loadFaces(false);
+        if (this._faceStatusFilter !== "pending") {
+          await this._refreshPendingFacesCount();
+        }
+        this._hasPendingUpdate = false;
+        this._render();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
   }
 
   async _deleteFace(faceId) {
-    try {
-      await this._callWS({ type: "ha_vision/faces/delete", face_id: faceId });
-      this._selectedFaces.delete(faceId);
-      this._showToast(this._t.review.deletedToast, "info");
-      await this._loadFaces(true);
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
+    await this._withBusy(`face:${faceId}`, async () => {
+      try {
+        await this._callWS({ type: "ha_vision/faces/delete", face_id: faceId });
+        this._selectedFaces.delete(faceId);
+        this._confirmKey = null;
+        this._showToast(this._t.review.deletedToast, "info");
+        await this._loadFaces(false);
+        if (this._faceStatusFilter !== "pending") {
+          await this._refreshPendingFacesCount();
+        }
+        this._hasPendingUpdate = false;
+        this._render();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
   }
 
   async _bulkDiscardSelected() {
     const faceIds = Array.from(this._selectedFaces);
     if (!faceIds.length) return;
-    try {
-      const res = await this._callWS({
-        type: "ha_vision/faces/bulk_discard",
-        face_ids: faceIds,
-      });
-      const count = Array.isArray(res.discarded) ? res.discarded.length : faceIds.length;
-      this._selectedFaces.clear();
-      this._showToast(
-        this._formatTemplate(this._t.review.bulkDiscardedToast, { count }),
-        "info"
-      );
-      await this._loadFaces(true);
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
+    await this._withBusy("bulk-discard", async () => {
+      try {
+        const res = await this._callWS({
+          type: "ha_vision/faces/bulk_discard",
+          face_ids: faceIds,
+        });
+        const discarded = Array.isArray(res.discarded) ? res.discarded : [];
+        const failed = Array.isArray(res.failed) ? res.failed : [];
+        for (const id of discarded) {
+          this._selectedFaces.delete(id);
+        }
+        if (failed.length > 0 && discarded.length > 0) {
+          this._showToast(
+            this._formatTemplate(this._t.review.bulkDiscardPartialToast, {
+              discarded: discarded.length,
+              failed: failed.length,
+            }),
+            "error"
+          );
+        } else if (failed.length > 0) {
+          this._showToast(
+            this._formatTemplate(this._t.review.bulkDiscardFailedToast, {
+              failed: failed.length,
+            }),
+            "error"
+          );
+        } else {
+          this._selectedFaces.clear();
+          this._showToast(
+            this._formatTemplate(this._t.review.bulkDiscardedToast, {
+              count: discarded.length,
+            }),
+            "info"
+          );
+        }
+        await this._loadFaces(false);
+        if (this._faceStatusFilter !== "pending") {
+          await this._refreshPendingFacesCount();
+        }
+        this._hasPendingUpdate = false;
+        this._render();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
   }
 
   // ---- People Actions ----
@@ -1309,19 +2030,22 @@ class HaVisionPanel extends HTMLElement {
       this._showToast(this._t.people.needName, "error");
       return false;
     }
-    try {
-      await this._callWS({
-        type: "ha_vision/persons/create",
-        name: trimmed,
-        person_entity_id: personEntityId || null,
-      });
-      this._showToast(this._t.people.createdToast, "success");
-      await this._refreshInfoOnly();
-      return true;
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-      return false;
-    }
+    let created = false;
+    await this._withBusy("person:create", async () => {
+      try {
+        await this._callWS({
+          type: "ha_vision/persons/create",
+          name: trimmed,
+          person_entity_id: personEntityId || null,
+        });
+        this._showToast(this._t.people.createdToast, "success");
+        await this._refreshInfoOnly();
+        created = true;
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
+    return created;
   }
 
   async _updatePerson(personId, name, personEntityId) {
@@ -1330,38 +2054,39 @@ class HaVisionPanel extends HTMLElement {
       this._showToast(this._t.people.needName, "error");
       return;
     }
-    try {
-      await this._callWS({
-        type: "ha_vision/persons/update",
-        person_id: personId,
-        name: trimmed,
-        person_entity_id: personEntityId || null,
-      });
-      this._editingPersonId = null;
-      this._showToast(this._t.people.updatedToast, "success");
-      await this._refreshInfoOnly();
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
+    await this._withBusy(`person:${personId}`, async () => {
+      try {
+        await this._callWS({
+          type: "ha_vision/persons/update",
+          person_id: personId,
+          name: trimmed,
+          person_entity_id: personEntityId || null,
+        });
+        this._editingPersonId = null;
+        this._showToast(this._t.people.updatedToast, "success");
+        await this._refreshInfoOnly();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
   }
 
   async _deletePerson(person) {
-    const msg = this._formatTemplate(this._t.people.confirmDelete, {
-      name: person.name,
+    await this._withBusy(`person:${person.id}`, async () => {
+      try {
+        await this._callWS({
+          type: "ha_vision/persons/delete",
+          person_id: person.id,
+        });
+        this._confirmKey = null;
+        this._expandedPeople.delete(person.id);
+        delete this._samplesByPerson[person.id];
+        this._showToast(this._t.people.deletedToast, "info");
+        await this._refreshInfoOnly();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
     });
-    if (!window.confirm(msg)) return;
-    try {
-      await this._callWS({
-        type: "ha_vision/persons/delete",
-        person_id: person.id,
-      });
-      this._expandedPeople.delete(person.id);
-      delete this._samplesByPerson[person.id];
-      this._showToast(this._t.people.deletedToast, "info");
-      await this._refreshInfoOnly();
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
   }
 
   async _uploadSample(personId, file) {
@@ -1395,7 +2120,7 @@ class HaVisionPanel extends HTMLElement {
       }
       this._showToast(this._t.people.sampleUploadedToast, "success");
       this._expandedPeople.add(personId);
-      await this._refreshInfoOnly();
+      await this._fetchInfo();
       await this._loadSamples(personId, true);
     } catch (err) {
       this._showToast(this._errorMessage(err), "error");
@@ -1422,7 +2147,7 @@ class HaVisionPanel extends HTMLElement {
       this._trainCameraPersonId = null;
       this._expandedPeople.add(personId);
       this._showToast(this._t.people.sampleCapturedToast, "success");
-      await this._refreshInfoOnly();
+      await this._fetchInfo();
       await this._loadSamples(personId, true);
     } catch (err) {
       const reason = err?.code && this._t.errors[err.code] ? err.code : null;
@@ -1434,20 +2159,87 @@ class HaVisionPanel extends HTMLElement {
   }
 
   async _deleteSample(personId, sampleId) {
-    try {
-      await this._callWS({
-        type: "ha_vision/samples/delete",
-        sample_id: sampleId,
-      });
-      this._showToast(this._t.people.sampleDeletedToast, "info");
-      await this._refreshInfoOnly();
-      await this._loadSamples(personId, true);
-    } catch (err) {
-      this._showToast(this._errorMessage(err), "error");
-    }
+    await this._withBusy(`sample:${sampleId}`, async () => {
+      try {
+        await this._callWS({
+          type: "ha_vision/samples/delete",
+          sample_id: sampleId,
+        });
+        this._confirmKey = null;
+        this._showToast(this._t.people.sampleDeletedToast, "info");
+        await this._fetchInfo();
+        await this._loadSamples(personId, true);
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
   }
 
   // ---- Camera Actions ----
+
+  async _addCamera(fd) {
+    const t = this._t.cameras;
+    const name = String(fd.get("name") || "").trim();
+    const sourceType = String(fd.get("source_type") || "rtsp");
+    const fps = parseFloat(String(fd.get("fps") || "2.0"));
+    const faceFps = parseFloat(String(fd.get("face_fps") || "5.0"));
+
+    if (!name) {
+      this._showToast(t.needCameraName, "error");
+      return;
+    }
+
+    const payload = {
+      type: "ha_vision/cameras/add",
+      name,
+      source_type: sourceType,
+      fps: Number.isFinite(fps) ? fps : 2.0,
+      face_fps: Number.isFinite(faceFps) ? faceFps : 5.0,
+    };
+
+    if (sourceType === "ha_camera") {
+      const selectedEntity = String(fd.get("camera_entity_select") || "").trim();
+      const manualEntity = String(fd.get("camera_entity_manual") || "").trim();
+      const entityId = manualEntity || selectedEntity;
+      if (!entityId || !entityId.startsWith("camera.")) {
+        this._showToast(t.needHaCameraEntity, "error");
+        return;
+      }
+      payload.camera_entity_id = entityId;
+    } else {
+      const detectUrl = String(fd.get("detect_url") || "").trim();
+      const recordUrl = String(fd.get("record_url") || "").trim();
+      if (!detectUrl) {
+        this._showToast(t.needDetectUrl, "error");
+        return;
+      }
+      payload.detect_url = detectUrl;
+      if (recordUrl) payload.record_url = recordUrl;
+    }
+
+    await this._withBusy("camera:add", async () => {
+      try {
+        await this._callWS(payload);
+        this._showAddCameraForm = false;
+        this._addCameraDraft = {};
+        this._showToast(t.cameraAddedToast, "success");
+        // Adding a camera triggers a config entry reload; retry info gently until ready
+        let fetched = await this._fetchInfo();
+        if (!fetched) {
+          await new Promise((r) => setTimeout(r, 900));
+          fetched = await this._fetchInfo();
+        }
+        if (this._entryId && !this._unsubscribe) {
+          await this._ensureSubscription();
+        }
+        this._hasPendingUpdate = false;
+        this._render();
+        this._syncLiveSnapshotTimer();
+      } catch (err) {
+        this._showToast(this._errorMessage(err), "error");
+      }
+    });
+  }
 
   async _toggleCamera(cameraId, enabled) {
     try {
@@ -1510,7 +2302,10 @@ class HaVisionPanel extends HTMLElement {
       );
     }
     if (typeof quality.motion === "number") {
-      const stillnessPct = Math.max(0, Math.min(100, Math.round((1 - quality.motion) * 100)));
+      const stillnessPct = Math.max(
+        0,
+        Math.min(100, Math.round((1 - quality.motion) * 100))
+      );
       parts.push(
         `<span class="chip" title="${escapeHtml(
           this._t.review.stillnessHint
@@ -1529,11 +2324,47 @@ class HaVisionPanel extends HTMLElement {
     return parts.length ? `<div class="chips">${parts.join("")}</div>` : "";
   }
 
+  _renderReviewPagination() {
+    if (this._facesTotal <= this._facesLimit && this._facesOffset === 0) {
+      return "";
+    }
+    const t = this._t.review;
+    const start = this._faces.length > 0 ? this._facesOffset + 1 : 0;
+    const end = Math.min(this._facesOffset + this._faces.length, this._facesTotal);
+    const hasPrev = this._facesOffset > 0;
+    const hasNext = this._facesOffset + this._facesLimit < this._facesTotal;
+
+    return `
+      <nav class="pagination" aria-label="Pagination">
+        <button
+          type="button"
+          class="btn"
+          data-action="prev-faces-page"
+          ${hasPrev ? "" : "disabled"}
+        >&larr; ${escapeHtml(t.prevPage)}</button>
+        <span class="muted pagination-info">${escapeHtml(
+          this._formatTemplate(t.pageRange, {
+            start,
+            end,
+            total: this._facesTotal,
+          })
+        )}</span>
+        <button
+          type="button"
+          class="btn"
+          data-action="next-faces-page"
+          ${hasNext ? "" : "disabled"}
+        >${escapeHtml(t.nextPage)} &rarr;</button>
+      </nav>
+    `;
+  }
+
   _renderReviewTab() {
     const t = this._t.review;
     const selectedCount = this._selectedFaces.size;
     const allSelected =
       this._faces.length > 0 && this._selectedFaces.size === this._faces.length;
+    const bulkBusy = this._busyActions.has("bulk-discard");
 
     const personOptions = this._persons
       .map(
@@ -1555,6 +2386,14 @@ class HaVisionPanel extends HTMLElement {
                 ? ` (${formatPercent(face.confidence)})`
                 : ""
             }`;
+        const busyKey = `face:${face.id}`;
+        const isBusy = this._busyActions.has(busyKey);
+        const confirmDelKey = `delete-face:${face.id}`;
+        const confirmingDel = this._confirmKey === confirmDelKey;
+        const zoomCaption = `${this._cameraName(face.camera_id)} — ${
+          showSnap ? t.viewSnapshot : guessLabel
+        }`;
+        const zoomSub = this._formatTime(face.ts);
 
         return `
           <article class="card face-card ${checked ? "selected" : ""}" data-face-id="${escapeHtml(
@@ -1568,10 +2407,18 @@ class HaVisionPanel extends HTMLElement {
               </label>
               ${
                 imgUrl
-                  ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(
-                      guessLabel
-                    )}" loading="lazy" />`
-                  : `<div class="img-placeholder">${escapeHtml(this._t.cameras.noImage)}</div>`
+                  ? `<img
+                      class="zoomable"
+                      src="${escapeHtml(imgUrl)}"
+                      alt="${escapeHtml(guessLabel)}"
+                      title="${escapeHtml(t.zoomHint)}"
+                      data-lightbox-caption="${escapeHtml(zoomCaption)}"
+                      data-lightbox-subcaption="${escapeHtml(zoomSub)}"
+                      loading="lazy"
+                    />`
+                  : `<div class="img-placeholder">${escapeHtml(
+                      this._t.cameras.noImage
+                    )}</div>`
               }
               ${
                 face.snapshot_url
@@ -1590,9 +2437,9 @@ class HaVisionPanel extends HTMLElement {
               </div>
               <div class="guess-row">
                 <span class="muted">${escapeHtml(t.guess)}:</span>
-                <span class="badge ${hasGuess ? "badge-info" : "badge-neutral"}">${escapeHtml(
-          guessLabel
-        )}</span>
+                <span class="badge ${
+                  hasGuess ? "badge-info" : "badge-neutral"
+                }">${escapeHtml(guessLabel)}</span>
               </div>
               ${this._renderQualityBadges(face.quality)}
               <div class="face-actions">
@@ -1600,8 +2447,14 @@ class HaVisionPanel extends HTMLElement {
                   hasGuess
                     ? `<button type="button" class="btn btn-primary" data-action="confirm-face" data-face-id="${escapeHtml(
                         face.id
-                      )}" data-person-id="${escapeHtml(face.predicted_person_id)}">
-                        ${escapeHtml(t.confirmAs)}: ${escapeHtml(face.predicted_person)}
+                      )}" data-person-id="${escapeHtml(
+                        face.predicted_person_id
+                      )}" data-busy-key="${escapeHtml(busyKey)}" ${
+                        isBusy ? "disabled" : ""
+                      }>
+                        ${escapeHtml(t.confirmAs)}: ${escapeHtml(
+                        face.predicted_person
+                      )}
                       </button>`
                     : ""
                 }
@@ -1616,7 +2469,9 @@ class HaVisionPanel extends HTMLElement {
                         </select>
                         <button type="button" class="btn" data-action="assign-face" data-face-id="${escapeHtml(
                           face.id
-                        )}">${escapeHtml(t.assignTo)}</button>
+                        )}" data-busy-key="${escapeHtml(busyKey)}" ${
+                        isBusy ? "disabled" : ""
+                      }>${escapeHtml(t.assignTo)}</button>
                       </div>`
                     : ""
                 }
@@ -1626,19 +2481,39 @@ class HaVisionPanel extends HTMLElement {
                   )}" aria-label="${escapeHtml(t.newPersonPlaceholder)}" />
                   <button type="button" class="btn" data-action="new-person-face" data-face-id="${escapeHtml(
                     face.id
-                  )}">${escapeHtml(t.createAndAssign)}</button>
+                  )}" data-busy-key="${escapeHtml(busyKey)}" ${
+          isBusy ? "disabled" : ""
+        }>${escapeHtml(t.createAndAssign)}</button>
                 </div>
                 <div class="inline-row space-between">
                   ${
                     this._faceStatusFilter !== "discarded"
                       ? `<button type="button" class="btn btn-danger-outline" data-action="discard-face" data-face-id="${escapeHtml(
                           face.id
-                        )}">${escapeHtml(t.discard)}</button>`
-                      : ""
+                        )}" data-busy-key="${escapeHtml(busyKey)}" ${
+                          isBusy ? "disabled" : ""
+                        }>${escapeHtml(t.discard)}</button>`
+                      : "<span></span>"
                   }
-                  <button type="button" class="btn btn-ghost-danger" data-action="delete-face" data-face-id="${escapeHtml(
-                    face.id
-                  )}">${escapeHtml(t.deletePermanently)}</button>
+                  ${
+                    confirmingDel
+                      ? `<div class="inline-confirm">
+                          <span class="muted">${escapeHtml(t.confirmDeleteFace)}</span>
+                          <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete-face" data-face-id="${escapeHtml(
+                            face.id
+                          )}" data-busy-key="${escapeHtml(busyKey)}" ${
+                          isBusy ? "disabled" : ""
+                        }>${escapeHtml(this._t.confirm)}</button>
+                          <button type="button" class="btn btn-sm" data-action="cancel-inline-confirm">${escapeHtml(
+                            this._t.cancel
+                          )}</button>
+                        </div>`
+                      : `<button type="button" class="btn btn-ghost-danger" data-action="delete-face" data-face-id="${escapeHtml(
+                          face.id
+                        )}" data-busy-key="${escapeHtml(busyKey)}" ${
+                          isBusy ? "disabled" : ""
+                        }>${escapeHtml(t.deletePermanently)}</button>`
+                  }
                 </div>
               </div>
             </div>
@@ -1646,6 +2521,9 @@ class HaVisionPanel extends HTMLElement {
         `;
       })
       .join("");
+
+    const emptyText =
+      this._faceStatusFilter === "pending" ? t.empty : t.emptyFiltered;
 
     return `
       <section class="section">
@@ -1679,18 +2557,23 @@ class HaVisionPanel extends HTMLElement {
                 : ""
             }
             ${
-              selectedCount > 0
-                ? `<button type="button" class="btn btn-danger" data-action="bulk-discard">${escapeHtml(
-                    t.bulkDiscard
-                  )} (${selectedCount})</button>`
+              this._faces.length
+                ? `<button
+                    type="button"
+                    class="btn btn-danger"
+                    data-action="bulk-discard"
+                    data-busy-key="bulk-discard"
+                    ${selectedCount === 0 ? "hidden" : ""}
+                    ${bulkBusy ? "disabled" : ""}
+                  >${escapeHtml(t.bulkDiscard)} (${selectedCount})</button>`
                 : ""
             }
           </div>
         </div>
         ${
           this._faces.length
-            ? `<div class="grid review-grid">${cards}</div>`
-            : `<div class="empty-state">${escapeHtml(t.empty)}</div>`
+            ? `<div class="grid review-grid">${cards}</div>${this._renderReviewPagination()}`
+            : `<div class="empty-state">${escapeHtml(emptyText)}</div>`
         }
       </section>
     `;
@@ -1713,6 +2596,7 @@ class HaVisionPanel extends HTMLElement {
 
   _renderPeopleTab() {
     const t = this._t.people;
+    const createBusy = this._busyActions.has("person:create");
     const cameraOptions = this._cameras
       .map(
         (c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`
@@ -1727,6 +2611,9 @@ class HaVisionPanel extends HTMLElement {
         const uploading = this._uploadingPersonId === person.id;
         const capturing = this._capturingPersonId === person.id;
         const samples = this._samplesByPerson[person.id] || [];
+        const personBusyKey = `person:${person.id}`;
+        const personBusy = this._busyActions.has(personBusyKey);
+        const confirmDelPerson = this._confirmKey === `delete-person:${person.id}`;
 
         const galleryHtml = expanded
           ? `<div class="sample-gallery">
@@ -1734,12 +2621,23 @@ class HaVisionPanel extends HTMLElement {
                 samples.length
                   ? samples
                       .map((sample) => {
-                        const srcLabel = t.source[sample.source] || sample.source || "";
+                        const srcLabel =
+                          t.source[sample.source] || sample.source || "";
+                        const sampleBusyKey = `sample:${sample.id}`;
+                        const sampleBusy = this._busyActions.has(sampleBusyKey);
+                        const confirmDelSample =
+                          this._confirmKey === `delete-sample:${sample.id}`;
                         return `
                           <div class="sample-item">
-                            <img src="${escapeHtml(sample.image_url)}" alt="${escapeHtml(
-                          person.name
-                        )}" loading="lazy" />
+                            <img
+                              class="zoomable"
+                              src="${escapeHtml(sample.image_url)}"
+                              alt="${escapeHtml(person.name)}"
+                              title="${escapeHtml(this._t.review.zoomHint)}"
+                              data-lightbox-caption="${escapeHtml(person.name)}"
+                              data-lightbox-subcaption="${escapeHtml(srcLabel)}"
+                              loading="lazy"
+                            />
                             <div class="sample-meta">
                               <span class="chip">${escapeHtml(srcLabel)}</span>
                               ${
@@ -1750,11 +2648,30 @@ class HaVisionPanel extends HTMLElement {
                                   : ""
                               }
                             </div>
-                            <button type="button" class="btn btn-ghost-danger btn-sm" data-action="delete-sample" data-person-id="${escapeHtml(
-                              person.id
-                            )}" data-sample-id="${escapeHtml(sample.id)}">${escapeHtml(
-                          t.deleteSample
-                        )}</button>
+                            ${
+                              confirmDelSample
+                                ? `<div class="inline-confirm compact">
+                                    <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete-sample" data-person-id="${escapeHtml(
+                                      person.id
+                                    )}" data-sample-id="${escapeHtml(
+                                      sample.id
+                                    )}" data-busy-key="${escapeHtml(
+                                      sampleBusyKey
+                                    )}" ${sampleBusy ? "disabled" : ""}>${escapeHtml(
+                                    t.confirmDeleteSample
+                                  )}</button>
+                                    <button type="button" class="btn btn-sm" data-action="cancel-inline-confirm">${escapeHtml(
+                                      t.cancel
+                                    )}</button>
+                                  </div>`
+                                : `<button type="button" class="btn btn-ghost-danger btn-sm" data-action="delete-sample" data-person-id="${escapeHtml(
+                                    person.id
+                                  )}" data-sample-id="${escapeHtml(
+                                    sample.id
+                                  )}" data-busy-key="${escapeHtml(sampleBusyKey)}" ${
+                                    sampleBusy ? "disabled" : ""
+                                  }>${escapeHtml(t.deleteSample)}</button>`
+                            }
                           </div>
                         `;
                       })
@@ -1765,7 +2682,9 @@ class HaVisionPanel extends HTMLElement {
           : "";
 
         return `
-          <article class="card person-card" data-person-id="${escapeHtml(person.id)}">
+          <article class="card person-card" data-person-id="${escapeHtml(
+            person.id
+          )}">
             <div class="card-body">
               ${
                 editing
@@ -1778,9 +2697,11 @@ class HaVisionPanel extends HTMLElement {
                       <select name="person_entity_id">
                         ${this._renderHaPersonOptions(person.person_entity_id)}
                       </select>
-                      <button type="submit" class="btn btn-primary">${escapeHtml(
-                        t.save
-                      )}</button>
+                      <button type="submit" class="btn btn-primary" data-busy-key="${escapeHtml(
+                        personBusyKey
+                      )}" ${personBusy ? "disabled" : ""}>${escapeHtml(
+                      t.save
+                    )}</button>
                       <button type="button" class="btn" data-action="cancel-edit-person">${escapeHtml(
                         t.cancel
                       )}</button>
@@ -1812,15 +2733,37 @@ class HaVisionPanel extends HTMLElement {
                         <button type="button" class="btn" data-action="edit-person" data-person-id="${escapeHtml(
                           person.id
                         )}">${escapeHtml(t.edit)}</button>
-                        <button type="button" class="btn btn-danger-outline" data-action="delete-person" data-person-id="${escapeHtml(
-                          person.id
-                        )}">${escapeHtml(t.delete)}</button>
+                        ${
+                          confirmDelPerson
+                            ? `<div class="inline-confirm">
+                                <span class="muted">${escapeHtml(
+                                  t.confirmDeleteInline
+                                )}</span>
+                                <button type="button" class="btn btn-danger btn-sm" data-action="confirm-delete-person" data-person-id="${escapeHtml(
+                                  person.id
+                                )}" data-busy-key="${escapeHtml(
+                                  personBusyKey
+                                )}" ${personBusy ? "disabled" : ""}>${escapeHtml(
+                                this._t.confirm
+                              )}</button>
+                                <button type="button" class="btn btn-sm" data-action="cancel-inline-confirm">${escapeHtml(
+                                  t.cancel
+                                )}</button>
+                              </div>`
+                            : `<button type="button" class="btn btn-danger-outline" data-action="delete-person" data-person-id="${escapeHtml(
+                                person.id
+                              )}" data-busy-key="${escapeHtml(personBusyKey)}" ${
+                                personBusy ? "disabled" : ""
+                              }>${escapeHtml(t.delete)}</button>`
+                        }
                       </div>
                     </div>`
               }
 
               <div class="train-bar">
-                <label class="btn btn-primary upload-label ${uploading ? "disabled" : ""}">
+                <label class="btn btn-primary upload-label ${
+                  uploading ? "disabled" : ""
+                }">
                   ${escapeHtml(uploading ? t.uploading : t.uploadPhoto)}
                   <input type="file" accept="image/*" class="upload-input" data-person-id="${escapeHtml(
                     person.id
@@ -1880,7 +2823,9 @@ class HaVisionPanel extends HTMLElement {
             <select name="person_entity_id" aria-label="${escapeHtml(t.linkEntity)}">
               ${this._renderHaPersonOptions(null)}
             </select>
-            <button type="submit" class="btn btn-primary">${escapeHtml(t.create)}</button>
+            <button type="submit" class="btn btn-primary" data-busy-key="person:create" ${
+              createBusy ? "disabled" : ""
+            }>${escapeHtml(t.create)}</button>
           </div>
         </form>
 
@@ -1890,6 +2835,141 @@ class HaVisionPanel extends HTMLElement {
             : `<div class="empty-state">${escapeHtml(t.empty)}</div>`
         }
       </section>
+    `;
+  }
+
+  _renderAddCameraForm() {
+    if (!this._showAddCameraForm) return "";
+    const t = this._t.cameras;
+    const isHa = this._addCameraSourceType === "ha_camera";
+    const adding = this._busyActions.has("camera:add");
+    const haCameras = this._getHaCameraEntities();
+    const d = this._addCameraDraft || {};
+
+    return `
+      <form class="card add-camera-card" id="add-camera-form">
+        <div class="card-body">
+          <div class="meta-row">
+            <h3>${escapeHtml(t.addCameraTitle)}</h3>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="toggle-add-camera">${escapeHtml(
+              this._t.cancel
+            )}</button>
+          </div>
+
+          <input type="hidden" name="source_type" value="${escapeHtml(
+            this._addCameraSourceType
+          )}" />
+
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">${escapeHtml(t.cameraName)}</span>
+              <input type="text" name="name" value="${escapeHtml(
+                d.name || ""
+              )}" placeholder="${escapeHtml(
+                t.cameraNamePlaceholder
+              )}" required />
+            </label>
+
+            <div class="field">
+              <span class="field-label">${escapeHtml(t.sourceType)}</span>
+              <div class="segmented" role="group">
+                <button type="button" class="seg-btn ${
+                  !isHa ? "active" : ""
+                }" data-action="set-camera-source" data-source-type="rtsp">${escapeHtml(
+      t.sourceRtsp
+    )}</button>
+                <button type="button" class="seg-btn ${
+                  isHa ? "active" : ""
+                }" data-action="set-camera-source" data-source-type="ha_camera">${escapeHtml(
+      t.sourceHaCamera
+    )}</button>
+              </div>
+            </div>
+          </div>
+
+          ${
+            isHa
+              ? `<div class="form-stack">
+                  <label class="field">
+                    <span class="field-label">${escapeHtml(t.haCameraEntity)}</span>
+                    ${
+                      haCameras.length
+                        ? `<select name="camera_entity_select">
+                            <option value="">${escapeHtml(t.selectHaCamera)}</option>
+                            ${haCameras
+                              .map(
+                                (c) =>
+                                  `<option value="${escapeHtml(
+                                    c.entity_id
+                                  )}" ${
+                                    d.camera_entity_select === c.entity_id
+                                      ? "selected"
+                                      : ""
+                                  }>${escapeHtml(c.name)} (${escapeHtml(
+                                    c.entity_id
+                                  )})</option>`
+                              )
+                              .join("")}
+                          </select>`
+                        : `<span class="muted">${escapeHtml(t.noHaCameras)}</span>`
+                    }
+                  </label>
+                  <label class="field">
+                    <input type="text" name="camera_entity_manual" value="${escapeHtml(
+                      d.camera_entity_manual || ""
+                    )}" placeholder="${escapeHtml(
+                      t.haCameraManualPlaceholder
+                    )}" aria-label="${escapeHtml(t.haCameraEntity)}" />
+                  </label>
+                </div>`
+              : `<div class="form-stack">
+                  <label class="field">
+                    <span class="field-label">${escapeHtml(t.detectUrl)}</span>
+                    <input type="text" name="detect_url" value="${escapeHtml(
+                      d.detect_url || ""
+                    )}" placeholder="${escapeHtml(
+                      t.detectUrlPlaceholder
+                    )}" required />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">${escapeHtml(t.recordUrl)}</span>
+                    <input type="text" name="record_url" value="${escapeHtml(
+                      d.record_url || ""
+                    )}" placeholder="${escapeHtml(
+                      t.recordUrlPlaceholder
+                    )}" />
+                  </label>
+                  <div class="tip-banner compact">${escapeHtml(
+                    t.rtspSecretTip
+                  )}</div>
+                </div>`
+          }
+
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">${escapeHtml(t.fpsLabel)}</span>
+              <input type="number" name="fps" min="0.5" max="15" step="0.5" value="${escapeHtml(
+                d.fps || "2.0"
+              )}" />
+            </label>
+            <label class="field">
+              <span class="field-label">${escapeHtml(t.faceFpsLabel)}</span>
+              <input type="number" name="face_fps" min="1" max="15" step="0.5" value="${escapeHtml(
+                d.face_fps || "5.0"
+              )}" />
+            </label>
+          </div>
+
+          <div class="btn-group">
+            <button type="submit" class="btn btn-primary" data-busy-key="camera:add" ${
+              adding ? "disabled" : ""
+            }>${escapeHtml(adding ? t.addingCamera : t.submitAddCamera)}</button>
+            <button type="button" class="btn" data-action="toggle-add-camera">${escapeHtml(
+              this._t.cancel
+            )}</button>
+          </div>
+        </div>
+      </form>
     `;
   }
 
@@ -1981,9 +3061,15 @@ class HaVisionPanel extends HTMLElement {
                 }>
                   ${
                     liveUrl
-                      ? `<img src="${escapeHtml(liveUrl)}" alt="${escapeHtml(
-                          t.liveSnapshot
-                        )}" />`
+                      ? `<img
+                          class="zoomable"
+                          src="${escapeHtml(liveUrl)}"
+                          alt="${escapeHtml(t.liveSnapshot)}"
+                          title="${escapeHtml(this._t.review.zoomHint)}"
+                          data-lightbox-caption="${escapeHtml(
+                            `${cam.name} — ${t.liveSnapshot}`
+                          )}"
+                        />`
                       : `<div class="img-placeholder">${escapeHtml(
                           t.offlineNoPreview
                         )}</div>`
@@ -1999,9 +3085,16 @@ class HaVisionPanel extends HTMLElement {
                   }>
                     ${
                       personUrl
-                        ? `<img src="${escapeHtml(personUrl)}" alt="${escapeHtml(
-                            t.latestPerson
-                          )}" loading="lazy" />`
+                        ? `<img
+                            class="zoomable"
+                            src="${escapeHtml(personUrl)}"
+                            alt="${escapeHtml(t.latestPerson)}"
+                            title="${escapeHtml(this._t.review.zoomHint)}"
+                            data-lightbox-caption="${escapeHtml(
+                              `${cam.name} — ${t.latestPerson}`
+                            )}"
+                            loading="lazy"
+                          />`
                         : `<div class="img-placeholder">${escapeHtml(t.noImage)}</div>`
                     }
                   </div>
@@ -2013,9 +3106,16 @@ class HaVisionPanel extends HTMLElement {
                   }>
                     ${
                       faceUrl
-                        ? `<img src="${escapeHtml(faceUrl)}" alt="${escapeHtml(
-                            t.latestFace
-                          )}" loading="lazy" />`
+                        ? `<img
+                            class="zoomable"
+                            src="${escapeHtml(faceUrl)}"
+                            alt="${escapeHtml(t.latestFace)}"
+                            title="${escapeHtml(this._t.review.zoomHint)}"
+                            data-lightbox-caption="${escapeHtml(
+                              `${cam.name} — ${t.latestFace}`
+                            )}"
+                            loading="lazy"
+                          />`
                         : `<div class="img-placeholder">${escapeHtml(t.noImage)}</div>`
                     }
                   </div>
@@ -2052,7 +3152,13 @@ class HaVisionPanel extends HTMLElement {
           <h2 data-role="cameras-heading">${escapeHtml(t.heading)} (${
       this._cameras.length
     })</h2>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" data-action="toggle-add-camera">
+              ${escapeHtml(this._showAddCameraForm ? this._t.cancel : `+ ${t.addCamera}`)}
+            </button>
+          </div>
         </div>
+        ${this._renderAddCameraForm()}
         ${
           this._cameras.length
             ? `<div class="grid cameras-grid">${cards}</div>`
@@ -2134,7 +3240,9 @@ class HaVisionPanel extends HTMLElement {
               ${kv(
                 t.retention,
                 typeof s.retention_days === "number"
-                  ? `${s.retention_days} ${t.days} / ${s.max_review_faces ?? "—"} ${t.faces}`
+                  ? `${s.retention_days} ${t.days} / ${
+                      s.max_review_faces ?? "—"
+                    } ${t.faces}`
                   : "—"
               )}
             </div>
@@ -2164,9 +3272,14 @@ class HaVisionPanel extends HTMLElement {
   }
 
   _render() {
+    this._hasPendingUpdate = false;
     const t = this._t;
     const tabs = [
-      { id: "review", label: t.tabs.review, badge: this._facesTotal > 0 ? this._facesTotal : null },
+      {
+        id: "review",
+        label: t.tabs.review,
+        badge: this._pendingFacesTotal > 0 ? this._pendingFacesTotal : null,
+      },
       { id: "people", label: t.tabs.people, badge: this._persons.length || null },
       { id: "cameras", label: t.tabs.cameras, badge: this._cameras.length || null },
       { id: "settings", label: t.tabs.settings, badge: null },
@@ -2223,8 +3336,16 @@ class HaVisionPanel extends HTMLElement {
         .topbar-left {
           display: flex;
           align-items: center;
-          gap: 12px;
+          gap: 10px;
           min-width: 0;
+        }
+        .brand-icon {
+          width: 32px;
+          height: 32px;
+          border-radius: 7px;
+          flex-shrink: 0;
+          display: block;
+          object-fit: contain;
         }
         .menu-btn {
           background: transparent;
@@ -2305,6 +3426,39 @@ class HaVisionPanel extends HTMLElement {
           border-radius: 999px;
           padding: 1px 7px;
           font-size: 0.75rem;
+        }
+
+        .conn-banner {
+          max-width: 1280px;
+          margin: 12px auto 0;
+          padding: 10px 16px;
+          border-radius: 10px;
+          background: rgba(219, 68, 55, 0.14);
+          border: 1px solid rgba(219, 68, 55, 0.35);
+          color: var(--error-color, #c62828);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+          font-size: 0.88rem;
+        }
+        .update-pill {
+          position: fixed;
+          bottom: 20px;
+          left: 50%;
+          transform: translateX(-50%);
+          z-index: 90;
+          display: inline-flex;
+          align-items: center;
+          gap: 10px;
+          padding: 8px 14px;
+          border-radius: 999px;
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          border: 1px solid var(--primary-color, #03a9f4);
+          box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+          font-size: 0.86rem;
         }
 
         main {
@@ -2396,6 +3550,14 @@ class HaVisionPanel extends HTMLElement {
           font-weight: 600;
         }
 
+        .zoomable {
+          cursor: zoom-in;
+          transition: filter 0.12s ease;
+        }
+        .zoomable:hover {
+          filter: brightness(1.05);
+        }
+
         .face-media {
           position: relative;
           background: var(--secondary-background-color, #1c1c1c);
@@ -2414,6 +3576,7 @@ class HaVisionPanel extends HTMLElement {
           position: absolute;
           top: 8px;
           left: 8px;
+          z-index: 2;
           background: rgba(0, 0, 0, 0.55);
           padding: 6px;
           border-radius: 8px;
@@ -2430,11 +3593,23 @@ class HaVisionPanel extends HTMLElement {
           position: absolute;
           bottom: 8px;
           right: 8px;
+          z-index: 2;
           background: rgba(0, 0, 0, 0.65) !important;
           color: #ffffff !important;
           border-radius: 8px;
           padding: 4px 10px;
           font-size: 0.78rem;
+        }
+
+        .pagination {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 14px;
+          padding-top: 4px;
+        }
+        .pagination-info {
+          font-variant-numeric: tabular-nums;
         }
 
         .meta-row, .guess-row, .inline-row, .person-header, .camera-header, .settings-cta {
@@ -2445,6 +3620,16 @@ class HaVisionPanel extends HTMLElement {
         }
         .meta-row, .person-header, .camera-header, .settings-cta, .space-between {
           justify-content: space-between;
+        }
+        .inline-confirm {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .inline-confirm.compact {
+          justify-content: space-between;
+          width: 100%;
         }
         .muted { color: var(--secondary-text-color, #727272); font-size: 0.86rem; }
         .body-copy { margin: 0; line-height: 1.5; font-size: 0.92rem; }
@@ -2497,7 +3682,7 @@ class HaVisionPanel extends HTMLElement {
           gap: 8px;
           margin-top: 4px;
         }
-        .inline-row input, .inline-row select, .inline-form input, .inline-form select, .train-camera-box select {
+        .inline-row input, .inline-row select, .inline-form input, .inline-form select, .train-camera-box select, .field input, .field select {
           flex: 1 1 130px;
           min-width: 0;
           padding: 7px 10px;
@@ -2507,11 +3692,38 @@ class HaVisionPanel extends HTMLElement {
           color: var(--primary-text-color, #212121);
           font-size: 0.88rem;
         }
+        .field input, .field select {
+          flex: none;
+          width: 100%;
+        }
         .inline-form {
           display: flex;
           flex-wrap: wrap;
           gap: 10px;
           align-items: center;
+        }
+        .form-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+          gap: 12px;
+        }
+        .form-stack {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .field {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .field-label {
+          font-size: 0.82rem;
+          font-weight: 500;
+          color: var(--secondary-text-color, #727272);
+        }
+        .add-camera-card {
+          border-color: var(--primary-color, #03a9f4);
         }
 
         .btn, .btn-ghost {
@@ -2574,6 +3786,10 @@ class HaVisionPanel extends HTMLElement {
           border-radius: 8px;
           font-size: 0.88rem;
           line-height: 1.45;
+        }
+        .tip-banner.compact {
+          padding: 7px 10px;
+          font-size: 0.82rem;
         }
 
         .sample-gallery {
@@ -2745,6 +3961,72 @@ class HaVisionPanel extends HTMLElement {
           gap: 12px;
         }
 
+        .lightbox-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 200;
+          background: rgba(0, 0, 0, 0.84);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 20px;
+        }
+        .lightbox-dialog {
+          max-width: min(94vw, 1100px);
+          max-height: 92vh;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .lightbox-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 16px;
+          color: #ffffff;
+        }
+        .lightbox-caption {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          font-size: 0.94rem;
+        }
+        .lightbox-sub {
+          font-size: 0.8rem;
+          color: rgba(255, 255, 255, 0.72);
+        }
+        .lightbox-close {
+          background: rgba(255, 255, 255, 0.16);
+          border: none;
+          color: #ffffff;
+          width: 36px;
+          height: 36px;
+          border-radius: 50%;
+          font-size: 24px;
+          line-height: 1;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+        }
+        .lightbox-close:hover {
+          background: rgba(255, 255, 255, 0.28);
+        }
+        .lightbox-body {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .lightbox-body img {
+          max-width: 92vw;
+          max-height: 82vh;
+          border-radius: 10px;
+          object-fit: contain;
+          background: #111111;
+          box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+        }
+
         .toast {
           position: fixed;
           bottom: 20px;
@@ -2755,7 +4037,7 @@ class HaVisionPanel extends HTMLElement {
           color: #ffffff;
           background: #323232;
           box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
-          z-index: 100;
+          z-index: 150;
           font-size: 0.9rem;
           line-height: 1.4;
         }
@@ -2764,6 +4046,7 @@ class HaVisionPanel extends HTMLElement {
 
         @media (max-width: 600px) {
           main { padding: 12px; }
+          .conn-banner { margin: 10px 12px 0; }
           .cameras-grid, .review-grid { grid-template-columns: 1fr; }
           .camera-previews { grid-template-columns: 1fr 1fr; }
         }
@@ -2776,6 +4059,7 @@ class HaVisionPanel extends HTMLElement {
               ? `<button type="button" class="menu-btn" data-action="toggle-menu" aria-label="Menu">&#9776;</button>`
               : ""
           }
+          <img class="brand-icon" src="/ha_vision_static/icon.png" alt="HA Vision" width="32" height="32" />
           <h1>${escapeHtml(t.title)}</h1>
         </div>
         <div class="topbar-right">
@@ -2815,8 +4099,12 @@ class HaVisionPanel extends HTMLElement {
           .join("")}
       </nav>
 
+      <div id="conn-banner-host"></div>
+
       <main>${contentHtml}</main>
 
+      <div id="update-banner-host"></div>
+      <div id="lightbox-host"></div>
       <div id="toast-host">${
         this._toast
           ? `<div class="toast ${escapeHtml(this._toast.kind)}" role="status">${escapeHtml(
@@ -2826,27 +4114,47 @@ class HaVisionPanel extends HTMLElement {
       }</div>
     `;
 
+    this._renderConnBanner();
+    this._renderUpdateBanner();
+    this._renderLightbox();
     this._bindEvents();
+  }
+
+  _bindSingleImageError(img) {
+    if (!img || img.classList.contains("brand-icon")) return;
+    img.addEventListener("error", () => {
+      const src = img.getAttribute("src") || "";
+      const slot = img.closest("[data-slot]");
+      if (slot) {
+        this._evictImageCacheForSlot(slot);
+      }
+      const placeholder = document.createElement("div");
+      placeholder.className = "img-placeholder";
+      placeholder.textContent =
+        slot?.dataset.slot === "snapshot"
+          ? this._t.cameras.offlineNoPreview
+          : this._t.cameras.noImage;
+      img.replaceWith(placeholder);
+      if (src.includes("/api/ha_vision/image/")) {
+        this._triggerExpiredUrlRecovery();
+      }
+    });
   }
 
   _bindEvents() {
     const root = this.shadowRoot;
 
-    // Image load fallback (replace broken/404 preview images cleanly)
+    // Image load fallback & zoomable lightbox clicks
     root.querySelectorAll("img").forEach((img) => {
-      img.addEventListener("error", () => {
-        const slot = img.closest("[data-slot]");
-        if (slot) {
-          delete slot.dataset.currentUrl;
-        }
-        const placeholder = document.createElement("div");
-        placeholder.className = "img-placeholder";
-        placeholder.textContent =
-          slot?.dataset.slot === "snapshot"
-            ? this._t.cameras.offlineNoPreview
-            : this._t.cameras.noImage;
-        img.replaceWith(placeholder);
-      });
+      if (img.classList.contains("brand-icon")) return;
+      this._bindSingleImageError(img);
+      if (img.classList.contains("zoomable")) {
+        this._attachZoomClick(
+          img,
+          img.dataset.lightboxCaption || img.alt || "",
+          img.dataset.lightboxSubcaption || ""
+        );
+      }
     });
 
     // Click actions
@@ -2868,6 +4176,8 @@ class HaVisionPanel extends HTMLElement {
           const prevTab = this._activeTab;
           const nextTab = el.dataset.tab;
           this._activeTab = nextTab;
+          this._confirmKey = null;
+          this._hasPendingUpdate = false;
           if (prevTab === "cameras" && nextTab !== "cameras") {
             this._stopLiveSnapshotTimer();
             this._revokeAllLiveSnapshotBlobUrls();
@@ -2894,17 +4204,37 @@ class HaVisionPanel extends HTMLElement {
         }
         if (action === "filter-faces") {
           this._faceStatusFilter = el.dataset.status;
+          this._facesOffset = 0;
+          this._selectedFaces.clear();
+          this._confirmKey = null;
+          await this._loadFaces(true);
+          return;
+        }
+        if (action === "prev-faces-page") {
+          this._facesOffset = Math.max(0, this._facesOffset - this._facesLimit);
           this._selectedFaces.clear();
           await this._loadFaces(true);
           return;
         }
-        if (action === "toggle-select-all") {
-          if (this._selectedFaces.size === this._faces.length) {
+        if (action === "next-faces-page") {
+          if (this._facesOffset + this._facesLimit < this._facesTotal) {
+            this._facesOffset += this._facesLimit;
             this._selectedFaces.clear();
-          } else {
+            await this._loadFaces(true);
+          }
+          return;
+        }
+        if (action === "toggle-select-all") {
+          const selectAll = this._selectedFaces.size !== this._faces.length;
+          this._selectedFaces.clear();
+          if (selectAll) {
             this._faces.forEach((f) => this._selectedFaces.add(f.id));
           }
-          this._render();
+          root.querySelectorAll(".face-select").forEach((cb) => {
+            cb.checked = selectAll;
+            cb.closest(".face-card")?.classList.toggle("selected", selectAll);
+          });
+          this._patchReviewSelectionDom();
           return;
         }
         if (action === "bulk-discard") {
@@ -2918,7 +4248,7 @@ class HaVisionPanel extends HTMLElement {
           } else {
             this._snapshotVisible.add(fid);
           }
-          this._render();
+          this._patchFaceSnapshotInPlace(fid);
           return;
         }
         if (action === "confirm-face") {
@@ -2953,7 +4283,15 @@ class HaVisionPanel extends HTMLElement {
           return;
         }
         if (action === "delete-face") {
+          this._setConfirmKey(`delete-face:${el.dataset.faceId}`);
+          return;
+        }
+        if (action === "confirm-delete-face") {
           await this._deleteFace(el.dataset.faceId);
+          return;
+        }
+        if (action === "cancel-inline-confirm") {
+          this._setConfirmKey(null);
           return;
         }
         if (action === "toggle-samples") {
@@ -2969,6 +4307,7 @@ class HaVisionPanel extends HTMLElement {
         }
         if (action === "edit-person") {
           this._editingPersonId = el.dataset.personId;
+          this._confirmKey = null;
           this._render();
           return;
         }
@@ -2978,6 +4317,10 @@ class HaVisionPanel extends HTMLElement {
           return;
         }
         if (action === "delete-person") {
+          this._setConfirmKey(`delete-person:${el.dataset.personId}`);
+          return;
+        }
+        if (action === "confirm-delete-person") {
           const person = this._persons.find((p) => p.id === el.dataset.personId);
           if (person) await this._deletePerson(person);
           return;
@@ -2996,7 +4339,53 @@ class HaVisionPanel extends HTMLElement {
           return;
         }
         if (action === "delete-sample") {
+          this._setConfirmKey(`delete-sample:${el.dataset.sampleId}`);
+          return;
+        }
+        if (action === "confirm-delete-sample") {
           await this._deleteSample(el.dataset.personId, el.dataset.sampleId);
+          return;
+        }
+        if (action === "toggle-add-camera") {
+          this._showAddCameraForm = !this._showAddCameraForm;
+          if (!this._showAddCameraForm) {
+            this._addCameraDraft = {};
+          }
+          this._render();
+          return;
+        }
+        if (action === "set-camera-source") {
+          const next = el.dataset.sourceType === "ha_camera" ? "ha_camera" : "rtsp";
+          if (this._addCameraSourceType !== next) {
+            const form = root.getElementById("add-camera-form");
+            if (form) {
+              const fd = new FormData(form);
+              this._addCameraDraft = {
+                ...this._addCameraDraft,
+                name: String(fd.get("name") || ""),
+                fps: String(fd.get("fps") || "2.0"),
+                face_fps: String(fd.get("face_fps") || "5.0"),
+                detect_url:
+                  fd.get("detect_url") !== null
+                    ? String(fd.get("detect_url") || "")
+                    : this._addCameraDraft.detect_url || "",
+                record_url:
+                  fd.get("record_url") !== null
+                    ? String(fd.get("record_url") || "")
+                    : this._addCameraDraft.record_url || "",
+                camera_entity_select:
+                  fd.get("camera_entity_select") !== null
+                    ? String(fd.get("camera_entity_select") || "")
+                    : this._addCameraDraft.camera_entity_select || "",
+                camera_entity_manual:
+                  fd.get("camera_entity_manual") !== null
+                    ? String(fd.get("camera_entity_manual") || "")
+                    : this._addCameraDraft.camera_entity_manual || "",
+              };
+            }
+            this._addCameraSourceType = next;
+            this._render();
+          }
           return;
         }
         if (action === "identify-camera") {
@@ -3005,7 +4394,7 @@ class HaVisionPanel extends HTMLElement {
       });
     });
 
-    // Face selection checkboxes
+    // Face selection checkboxes (in-place update, never destroys Shadow DOM!)
     root.querySelectorAll(".face-select").forEach((cb) => {
       cb.addEventListener("change", () => {
         const fid = cb.dataset.faceId;
@@ -3014,7 +4403,8 @@ class HaVisionPanel extends HTMLElement {
         } else {
           this._selectedFaces.delete(fid);
         }
-        this._render();
+        cb.closest(".face-card")?.classList.toggle("selected", cb.checked);
+        this._patchReviewSelectionDom();
       });
     });
 
@@ -3044,6 +4434,16 @@ class HaVisionPanel extends HTMLElement {
         );
       });
     });
+
+    // Add camera form
+    const addCameraForm = root.getElementById("add-camera-form");
+    if (addCameraForm) {
+      addCameraForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(addCameraForm);
+        await this._addCamera(fd);
+      });
+    }
 
     // File upload inputs
     root.querySelectorAll(".upload-input").forEach((input) => {
