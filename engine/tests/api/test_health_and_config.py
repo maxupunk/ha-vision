@@ -186,6 +186,44 @@ def test_rtsp_credential_redaction_in_status_and_logs(
     assert "mypass" not in rendered
     assert "***:***@10.0.0.10:554" in rendered
 
+    # Exception instances passed as log args (and numeric formatters preserved)
+    exc = RuntimeError("ffprobe failed for rtsp://testuser:verysecret999@host:8554/stream")
+    exc_record = logging.LogRecord(
+        name="test",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="Stream error attempt %d for %s (%s)",
+        args=(3, "rtsp://***:***@host:8554/stream", exc),
+        exc_info=None,
+    )
+    assert filt.filter(exc_record) is True
+    exc_rendered = exc_record.getMessage()
+    assert "verysecret999" not in exc_rendered
+    assert "testuser" not in exc_rendered
+    assert "***:***@host:8554/stream" in exc_rendered
+    assert "attempt 3" in exc_rendered
+
+    # Traceback via exc_info also gets redacted
+    try:
+        raise RuntimeError("connect failed: rtsp://admin:tbsecret@10.0.0.10:554/ch1")
+    except RuntimeError:
+        import sys
+
+        tb_record = logging.LogRecord(
+            name="test",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="Unexpected failure",
+            args=(),
+            exc_info=sys.exc_info(),
+        )
+    assert filt.filter(tb_record) is True
+    assert tb_record.exc_text is not None
+    assert "tbsecret" not in tb_record.exc_text
+    assert "***:***@10.0.0.10:554/ch1" in tb_record.exc_text
+
 
 def test_default_create_app_wires_real_vision_engine_gracefully(tmp_path: Path) -> None:
     """Verify default factory wires real VisionEngine + FaceIndex even without ONNX files."""
