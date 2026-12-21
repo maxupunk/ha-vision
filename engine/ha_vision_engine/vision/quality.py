@@ -87,46 +87,77 @@ def compute_sharpness(aligned_face: NDArray[np.uint8]) -> float:
     return float(min(inner_laplacian, eye_tenengrad_scaled))
 
 
+def _project_landmarks_upright(
+    pts: NDArray[np.float32],
+) -> tuple[float, float, float, float, float, float, float, float] | None:
+    """Project 5 SCRFD landmarks into the roll-compensated eye-axis ``(u, v)`` frame.
+
+    Origin sits at the midpoint between left and right eyes:
+    - ``u`` points along ``left_eye -> right_eye``
+    - ``v`` points downward perpendicular to the eye line
+
+    Returns ``(dx, inter_eye, roll_deg, nose_u, nose_v, lm_u, rm_u, mouth_mid_v)``
+    or ``None`` if landmarks are degenerate.
+    """
+    if pts.shape != (5, 2) or not bool(np.all(np.isfinite(pts))):
+        return None
+    left_eye, right_eye, nose, left_mouth, right_mouth = pts
+    dx = float(right_eye[0] - left_eye[0])
+    dy = float(right_eye[1] - left_eye[1])
+    inter_eye = math.hypot(dx, dy)
+    if inter_eye <= 1e-6:
+        return None
+
+    ux, uy = dx / inter_eye, dy / inter_eye
+    vx, vy = -uy, ux
+    eyes_mid_x = 0.5 * (float(left_eye[0]) + float(right_eye[0]))
+    eyes_mid_y = 0.5 * (float(left_eye[1]) + float(right_eye[1]))
+
+    nose_dx = float(nose[0]) - eyes_mid_x
+    nose_dy = float(nose[1]) - eyes_mid_y
+    nose_u = nose_dx * ux + nose_dy * uy
+    nose_v = nose_dx * vx + nose_dy * vy
+
+    lm_u = (float(left_mouth[0]) - eyes_mid_x) * ux + (float(left_mouth[1]) - eyes_mid_y) * uy
+    rm_u = (float(right_mouth[0]) - eyes_mid_x) * ux + (float(right_mouth[1]) - eyes_mid_y) * uy
+
+    mouth_mid_x = 0.5 * (float(left_mouth[0]) + float(right_mouth[0]))
+    mouth_mid_y = 0.5 * (float(left_mouth[1]) + float(right_mouth[1]))
+    mouth_mid_v = (mouth_mid_x - eyes_mid_x) * vx + (mouth_mid_y - eyes_mid_y) * vy
+
+    roll_deg = abs(math.degrees(math.atan2(dy, dx)))
+    return dx, inter_eye, roll_deg, nose_u, nose_v, lm_u, rm_u, mouth_mid_v
+
+
 def compute_pose_3d(landmarks: NDArray[np.float32]) -> tuple[float, float, float]:
-    """Estimate frontal pose ``(yaw_proxy, pitch_proxy, roll_deg)`` from 5 SCRFD landmarks.
+    """Estimate roll-compensated frontal pose ``(yaw_proxy, pitch_proxy, roll_deg)``.
 
     Landmarks order: ``[left_eye, right_eye, nose, left_mouth, right_mouth]``.
-    - ``yaw_proxy = abs(nose_x - eyes_mid_x) / inter_eye_dist``
-    - ``pitch_proxy = abs((nose_y - eyes_mid_y) / face_h - 0.50)``, penalized when
+    All horizontal/vertical offsets are measured in the roll-compensated eye-axis
+    frame ``(u, v)`` so in-plane head tilt does not inject spurious yaw or pitch:
+    - ``yaw_proxy = abs(nose_u) / inter_eye_dist``
+    - ``pitch_proxy = abs(nose_v / face_h - 0.50)``, penalized when
       ``face_h / inter_eye < 0.60`` (severe looking-down/up vertical foreshortening)
     - ``roll_deg = abs(atan2(right_eye_y - left_eye_y, right_eye_x - left_eye_x))`` in degrees
     """
     pts = np.asarray(landmarks, dtype=np.float32)
-    if pts.shape != (5, 2):
+    projected = _project_landmarks_upright(pts)
+    if projected is None:
         return 1.0, 1.0, 90.0
-    left_eye = pts[0]
-    right_eye = pts[1]
-    nose = pts[2]
-    left_mouth = pts[3]
-    right_mouth = pts[4]
+    _dx, inter_eye, roll, nose_u, nose_v, _lm_u, _rm_u, mouth_mid_v = projected
 
-    inter_eye = float(np.linalg.norm(right_eye - left_eye))
-    if inter_eye <= 1e-6:
-        return 1.0, 1.0, 90.0
+    yaw = abs(nose_u) / inter_eye
 
-    eyes_mid_x = 0.5 * (float(left_eye[0]) + float(right_eye[0]))
-    yaw = abs(float(nose[0]) - eyes_mid_x) / inter_eye
-
-    eyes_mid_y = 0.5 * (float(left_eye[1]) + float(right_eye[1]))
-    mouth_mid_y = 0.5 * (float(left_mouth[1]) + float(right_mouth[1]))
-    face_h = mouth_mid_y - eyes_mid_y
+    face_h = mouth_mid_v
     if face_h <= 1e-6:
         pitch = 1.0
     else:
-        nose_ratio = (float(nose[1]) - eyes_mid_y) / max(face_h, 1e-6)
+        nose_ratio = nose_v / max(face_h, 1e-6)
         pitch = abs(nose_ratio - 0.50)
         aspect = face_h / inter_eye
         if aspect < _FORESHORTEN_RATIO:
             pitch = max(pitch, _FORESHORTEN_RATIO - aspect + _FORESHORTEN_OFFSET)
 
-    dx = float(right_eye[0] - left_eye[0])
-    dy = float(right_eye[1] - left_eye[1])
-    roll = abs(math.degrees(math.atan2(dy, dx)))
     return yaw, pitch, roll
 
 
@@ -146,11 +177,12 @@ def check_landmark_geometry(
     1. Valid bbox aspect ratio in ``[0.50, 1.60]`` and all 5 landmarks contained
        within the face bbox (allowing 15% margin).
     2. Upright landmark ordering (roll-compensated): ``right_eye_x > left_eye_x``,
-       ``right_mouth_x > left_mouth_x``, and ``eyes_mid_y < nose_y < mouth_mid_y``.
+       ``right_mouth_u > left_mouth_u``, and ``0 < nose_v < mouth_mid_v``.
     3. Mouth-to-eye proportion: ``0.45 <= mouth_width / inter_eye <= 1.55``.
     """
     pts = np.asarray(landmarks, dtype=np.float32)
-    if pts.shape != (5, 2) or not bool(np.all(np.isfinite(pts))):
+    projected = _project_landmarks_upright(pts)
+    if projected is None:
         return False
 
     x1, y1, x2, y2 = bbox
@@ -173,34 +205,15 @@ def check_landmark_geometry(
     ):
         return False
 
-    left_eye, right_eye, nose, left_mouth, right_mouth = pts
-    dx = float(right_eye[0] - left_eye[0])
-    dy = float(right_eye[1] - left_eye[1])
+    dx, inter_eye, _roll, _nose_u, nose_v, lm_u, rm_u, mouth_mid_v = projected
     if dx <= 0.0:
         return False
-    inter_eye = math.hypot(dx, dy)
-    if inter_eye <= 1e-6:
+    if rm_u <= lm_u:
+        return False
+    if not (0.0 < nose_v < mouth_mid_v):
         return False
 
-    # Project into roll-compensated upright coordinates (u = eye axis, v = downward axis)
-    ux, uy = dx / inter_eye, dy / inter_eye
-    vx, vy = -uy, ux
-    eyes_mid_x = 0.5 * (float(left_eye[0]) + float(right_eye[0]))
-    eyes_mid_y = 0.5 * (float(left_eye[1]) + float(right_eye[1]))
-
-    lm_ux = (float(left_mouth[0]) - eyes_mid_x) * ux + (float(left_mouth[1]) - eyes_mid_y) * uy
-    rm_ux = (float(right_mouth[0]) - eyes_mid_x) * ux + (float(right_mouth[1]) - eyes_mid_y) * uy
-    if rm_ux <= lm_ux:
-        return False
-
-    nose_uy = (float(nose[0]) - eyes_mid_x) * vx + (float(nose[1]) - eyes_mid_y) * vy
-    mouth_mid_x = 0.5 * (float(left_mouth[0]) + float(right_mouth[0]))
-    mouth_mid_y = 0.5 * (float(left_mouth[1]) + float(right_mouth[1]))
-    mouth_uy = (mouth_mid_x - eyes_mid_x) * vx + (mouth_mid_y - eyes_mid_y) * vy
-    if not (0.0 < nose_uy < mouth_uy):
-        return False
-
-    mouth_width = float(np.linalg.norm(right_mouth - left_mouth))
+    mouth_width = float(np.linalg.norm(pts[4] - pts[3]))
     mouth_ratio = mouth_width / inter_eye
     return _MIN_MOUTH_EYE_RATIO <= mouth_ratio <= _MAX_MOUTH_EYE_RATIO
 

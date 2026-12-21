@@ -71,6 +71,8 @@ def test_person_crud_and_unlink_entity(
     assert del_resp.status_code == 200
     assert client.get("/api/persons").json() == []
     assert client.delete(f"/api/persons/{pid}").status_code == 404
+    # Person updates & delete clear recognition cooldown
+    assert len(api_env[1].clear_cooldown_calls) >= 3
 
 
 def test_upload_sample_reloads_face_index_and_delete_cleans_files(
@@ -220,6 +222,86 @@ def test_identify_works_when_camera_disabled_and_enqueues_unknown_faces(
     faces = client.get("/api/faces?status=pending").json()
     assert faces["total"] == 1
     assert faces["items"][0]["id"] == second["face_id"]
+
+
+def test_identify_updates_last_face_with_best_face_and_broadcasts_ws_event(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, app = api_env
+    _setup_camera(client, enabled=False)
+    pid = client.post("/api/persons", json={"name": "Maxuel"}).json()["id"]
+
+    best_shot = make_shot(
+        camera_id="recepcao",
+        seed=15,
+        ts=6000.0,
+        quality=make_quality(score=0.92),
+    )
+    worst_shot = make_shot(
+        camera_id="recepcao",
+        seed=16,
+        ts=6001.0,
+        quality=make_quality(score=0.55),
+    )
+    # engine.identify returns results sorted descending by quality.score (best first)
+    engine.identify_handler = lambda cam_id, dur: [
+        (best_shot, Match(person_id=pid, score=0.88)),
+        (worst_shot, Match(person_id=None, score=0.18)),
+    ]
+
+    with client.websocket_connect("/api/ws") as ws:
+        ws.receive_json()  # initial snapshot
+        resp = client.post("/api/cameras/recepcao/identify", json={"duration_s": 2.0})
+        assert resp.status_code == 200
+
+        evt1 = ws.receive_json()
+        evt2 = ws.receive_json()
+        assert evt1["type"] == "face_recognized"
+        assert evt1["camera"] == "recepcao"
+        assert evt1["person"] == "Maxuel"
+        assert evt1["person_id"] == pid
+        assert evt1["known"] is True
+        assert evt2 == {"type": "faces_changed"}
+
+    # RuntimeStateStore.last_face and latest/face.jpg MUST hold pairs[0] (best_shot), NOT worst!
+    snap = app.state.state_store.build_snapshot_message()
+    last_face = snap["cameras"]["recepcao"]["last_face"]
+    assert last_face["person"] == "Maxuel"
+    assert last_face["known"] is True
+    assert last_face["ts"] == 6000.0
+    assert client.get("/api/cameras/recepcao/latest/face.jpg").content == best_shot.crop_jpeg
+
+
+def test_upload_sample_enforces_bounded_size_and_invalid_image_422(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ha_vision_engine.contracts import FaceValidationError
+
+    client, engine, _, _ = api_env
+    pid = client.post("/api/persons", json={"name": "UploadTest"}).json()["id"]
+
+    # 1. invalid_image reason returned as HTTP 422
+    def _raise_invalid(_bytes: bytes):
+        raise FaceValidationError("invalid_image", "Uploaded file is not a valid image.")
+
+    engine.analyze_handler = _raise_invalid
+    bad_resp = client.post(
+        f"/api/persons/{pid}/samples",
+        files={"file": ("broken.jpg", b"not-a-jpeg", "image/jpeg")},
+    )
+    assert bad_resp.status_code == 422
+    assert bad_resp.json()["reason"] == "invalid_image"
+
+    # 2. Bounded upload cap stops reading past MAX_UPLOAD_BYTES + 1 and returns 422
+    monkeypatch.setattr("ha_vision_engine.api.routes.MAX_UPLOAD_BYTES", 512)
+    monkeypatch.setattr("ha_vision_engine.services.vision_service.MAX_UPLOAD_BYTES", 512)
+    oversize_resp = client.post(
+        f"/api/persons/{pid}/samples",
+        files={"file": ("big.jpg", b"\xff" * 4096, "image/jpeg")},
+    )
+    assert oversize_resp.status_code == 422
+    assert "exceeds maximum size" in oversize_resp.json()["detail"]
 
 
 def test_capture_sample_from_camera_and_error_cases(

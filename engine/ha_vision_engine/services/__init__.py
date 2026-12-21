@@ -8,8 +8,10 @@ from .errors import (
     InvalidInputError,
     NotFoundError,
     ServiceError,
+    ServiceUnavailableError,
 )
 from .events import EngineEventBridge
+from .face_recorder import FaceObservationRecorder, RecordedFaceObservation
 from .redaction import CredentialRedactionFilter, configure_logging, redact_text
 from .state import CameraRuntimeState, RuntimeStateStore
 from .vision_service import FaceIndexProtocol, VisionService
@@ -22,10 +24,13 @@ __all__ = [
     "CredentialRedactionFilter",
     "EngineEventBridge",
     "FaceIndexProtocol",
+    "FaceObservationRecorder",
     "InvalidInputError",
     "NotFoundError",
+    "RecordedFaceObservation",
     "RuntimeStateStore",
     "ServiceError",
+    "ServiceUnavailableError",
     "VisionService",
     "WebSocketHub",
     "configure_logging",

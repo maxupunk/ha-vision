@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 
@@ -61,15 +62,26 @@ class OccupancyTracker:
         self._consecutive_on = 0
         self._last_positive_ts = None
 
-    def update(self, detected_count: int, ts: float) -> OccupancyUpdate:
+    def update(
+        self,
+        detected_count: int,
+        ts: float | None = None,
+        *,
+        mono_ts: float | None = None,
+    ) -> OccupancyUpdate:
         """Advance state machine using ``detected_count`` observed at timestamp ``ts``."""
+        now = (
+            mono_ts
+            if mono_ts is not None
+            else (time.monotonic() if ts is None else float(ts))
+        )
         count = max(0, int(detected_count))
         prev_occupied = self._occupied
         prev_count = self._person_count
 
         if count > 0:
             self._consecutive_on += 1
-            self._last_positive_ts = ts
+            self._last_positive_ts = now
             if not self._occupied and self._consecutive_on >= self._min_frames_on:
                 self._occupied = True
             self._person_count = count if self._occupied else 0
@@ -78,7 +90,7 @@ class OccupancyTracker:
             if self._occupied:
                 if (
                     self._last_positive_ts is None
-                    or (ts - self._last_positive_ts) >= self._off_delay_s
+                    or (now - self._last_positive_ts) >= self._off_delay_s
                 ):
                     self._occupied = False
                     self._person_count = 0

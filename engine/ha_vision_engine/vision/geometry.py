@@ -178,12 +178,31 @@ def crop_face_with_margin(
     return np.ascontiguousarray(crop)
 
 
+REVIEW_SNAPSHOT_MAX_WIDTH = 1280
+
+
 def encode_jpeg(image_bgr: NDArray[np.uint8], quality: int = 85) -> bytes:
     """Encode a BGR numpy image to JPEG bytes."""
     ok, buf = cv2.imencode(".jpg", image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
         raise ValueError("Failed to encode image to JPEG")
     return buf.tobytes()
+
+
+def encode_snapshot_jpeg(
+    image_bgr: NDArray[np.uint8],
+    *,
+    quality: int = 85,
+    max_width: int = REVIEW_SNAPSHOT_MAX_WIDTH,
+) -> bytes:
+    """Downscale wide frames to ``max_width`` (preserving aspect ratio) before JPEG encoding."""
+    h, w = image_bgr.shape[:2]
+    if max_width > 0 and w > max_width:
+        scale = float(max_width) / float(w)
+        new_h = max(1, int(round(h * scale)))
+        resized = cv2.resize(image_bgr, (int(max_width), new_h), interpolation=cv2.INTER_AREA)
+        return encode_jpeg(np.asarray(resized, dtype=np.uint8), quality=quality)
+    return encode_jpeg(image_bgr, quality=quality)
 
 
 def decode_jpeg(data: bytes) -> NDArray[np.uint8] | None:

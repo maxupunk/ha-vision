@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
@@ -60,22 +62,28 @@ class MotionPrefilter:
     def should_infer(
         self,
         frame_bgr: NDArray[np.uint8],
-        ts: float,
+        ts: float | None = None,
         *,
         is_occupied: bool,
+        mono_ts: float | None = None,
     ) -> tuple[bool, float]:
         """Return ``(run_inference, motion_level)`` and record heartbeat timestamp if True."""
+        now = (
+            mono_ts
+            if mono_ts is not None
+            else (time.monotonic() if ts is None else float(ts))
+        )
         motion = self.compute_motion(frame_bgr)
         if is_occupied:
-            self._last_infer_ts = ts
+            self._last_infer_ts = now
             return True, motion
         if self._last_infer_ts is None:
-            self._last_infer_ts = ts
+            self._last_infer_ts = now
             return True, motion
         if motion >= self._motion_threshold:
-            self._last_infer_ts = ts
+            self._last_infer_ts = now
             return True, motion
-        if (ts - self._last_infer_ts) >= self._heartbeat_s:
-            self._last_infer_ts = ts
+        if (now - self._last_infer_ts) >= self._heartbeat_s:
+            self._last_infer_ts = now
             return True, motion
         return False, motion

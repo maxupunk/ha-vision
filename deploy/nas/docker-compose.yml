@@ -20,3 +20,8 @@ services:
       - HA_VISION_MODELS_DIR=/app/models
     volumes:
       - ./data:/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"

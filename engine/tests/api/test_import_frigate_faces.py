@@ -108,3 +108,36 @@ def test_import_frigate_faces_dry_run(tmp_path: Path) -> None:
     assert summary.total_imported == 1
     assert summary.total_rejected == 1
     assert summary.total_reasons["invalid_image"] == 1
+
+
+def test_import_frigate_faces_continues_after_per_file_http_error(tmp_path: Path) -> None:
+    import httpx
+
+    faces_dir = tmp_path / "frigate_err"
+    (faces_dir / "Alice").mkdir(parents=True)
+    _write_image(faces_dir / "Alice" / "01_timeout.jpg", ".jpg", (10, 200, 10))
+    _write_image(faces_dir / "Alice" / "02_ok.jpg", ".jpg", (10, 200, 10))
+
+    post_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_count
+        if request.method == "GET" and request.url.path == "/api/persons":
+            return httpx.Response(200, json=[{"id": "p1", "name": "Alice"}])
+        if request.method == "POST" and request.url.path == "/api/persons/p1/samples":
+            post_count += 1
+            if post_count == 1:
+                raise httpx.ReadTimeout("simulated timeout", request=request)
+            return httpx.Response(201, json={"id": "s1"})
+        return httpx.Response(404)
+
+    with httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(handler)) as cli:
+        summary = _TOOL.import_frigate_faces(
+            frigate_faces_dir=faces_dir,
+            engine_url="http://testserver",
+            client=cli,
+        )
+
+    assert summary.total_imported == 1
+    assert summary.total_rejected == 1
+    assert summary.total_reasons["http_error"] == 1

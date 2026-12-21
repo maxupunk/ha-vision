@@ -17,11 +17,15 @@ from ha_vision_engine.contracts import (
     redact_url,
 )
 from ha_vision_engine.vision.stream import (
+    RETRY_ANALYZE_DURATION_US,
+    RETRY_PROBE_SIZE_BYTES,
     FFmpegFrameReader,
+    _read_exact,
     _start_stderr_drainer,
     build_ffmpeg_cmd,
     build_ffprobe_cmd,
     clear_dimensions_cache,
+    clear_hwaccel_fallback_cache,
     probe_stream_dimensions,
 )
 
@@ -62,6 +66,7 @@ def test_build_ffmpeg_and_ffprobe_cmds_with_tcp_low_latency_and_vaapi() -> None:
     assert "-analyzeduration" in sw_cmd
     assert "-probesize" in sw_cmd
     assert "-hwaccel" not in sw_cmd
+    assert sw_cmd[sw_cmd.index("-threads") + 1] == "2"
     assert "bgr24" in sw_cmd
     assert "fps=3.000" in sw_cmd
 
@@ -69,6 +74,7 @@ def test_build_ffmpeg_and_ffprobe_cmds_with_tcp_low_latency_and_vaapi() -> None:
     assert "-hwaccel" in vaapi_cmd
     assert "vaapi" in vaapi_cmd
     assert "/dev/dri/renderD128" in vaapi_cmd
+    assert vaapi_cmd[vaapi_cmd.index("-threads") + 1] == "1"
     assert "fps=5.000" in vaapi_cmd
 
 
@@ -375,3 +381,169 @@ def test_ffmpeg_frame_reader_missing_env_emits_error_without_crashing(
         assert ("error", "missing env HA_VISION_X") in statuses_fixed
     finally:
         reader_fixed.stop()
+
+
+def test_read_exact_zero_copy_bytearray() -> None:
+    payload = bytes(range(12))
+    raw = _read_exact(io.BytesIO(payload), 12)
+    assert isinstance(raw, bytearray)
+    frame = np.frombuffer(raw, dtype=np.uint8).reshape((2, 2, 3))
+    assert frame.flags.writeable is True
+    assert int(frame[0, 0, 0]) == 0
+    raw[0] = 99
+    assert int(frame[0, 0, 0]) == 99  # zero-copy view directly over bytearray
+    assert _read_exact(io.BytesIO(b"short"), 12) is None
+
+
+def test_vaapi_fallback_caches_per_url_preserves_dimensions_and_closes_pipes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_dimensions_cache()
+    clear_hwaccel_fallback_cache()
+    url = "rtsp://10.0.0.10:554/hevc_ch7"
+    frame_bytes = bytes([42] * (4 * 4 * 3))
+
+    probe_calls = 0
+
+    def fake_probe(probe_url, **kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        return (4, 4)
+
+    class FakePipe(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.was_closed = False
+
+        def close(self) -> None:
+            self.was_closed = True
+            super().close()
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], stdout_data: bytes, stderr_data: bytes = b"") -> None:
+            self.cmd = cmd
+            self.stdout = FakePipe(stdout_data)
+            self.stderr = FakePipe(stderr_data)
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    spawned: list[FakePopen] = []
+
+    def fake_popen(cmd, **kwargs):
+        if "-hwaccel" in cmd:
+            proc = FakePopen(cmd, b"", b"Nothing was written into output file\n")
+        else:
+            proc = FakePopen(cmd, frame_bytes)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr("ha_vision_engine.vision.stream.probe_stream_dimensions", fake_probe)
+    monkeypatch.setattr("ha_vision_engine.vision.stream.subprocess.Popen", fake_popen)
+
+    # First reader tries VAAPI -> fails -> keeps dimensions cache (use_cache=True) ->
+    # retries with software + larger analyzeduration/probesize -> delivers frame!
+    reader1 = FFmpegFrameReader(
+        url,
+        fps=5.0,
+        hwaccel="vaapi",
+        backoff_initial_s=0.05,
+        backoff_max_s=0.1,
+    )
+    reader1.start()
+    try:
+        item = reader1.read(timeout_s=2.0)
+        assert item is not None
+        frame, _ts = item
+        assert frame.shape == (4, 4, 3)
+        assert int(frame[0, 0, 0]) == 42
+    finally:
+        reader1.stop()
+
+    assert len(spawned) >= 2
+    assert "-hwaccel" in spawned[0].cmd
+    assert "-hwaccel" not in spawned[1].cmd
+    assert spawned[1].cmd[spawned[1].cmd.index("-analyzeduration") + 1] == str(
+        RETRY_ANALYZE_DURATION_US
+    )
+    assert spawned[1].cmd[spawned[1].cmd.index("-probesize") + 1] == str(RETRY_PROBE_SIZE_BYTES)
+    assert spawned[0].stdout.was_closed is True
+    assert spawned[0].stderr.was_closed is True
+
+    # Second reader for the same URL must use cached software fallback directly (no VAAPI retry!)
+    spawned.clear()
+    reader2 = FFmpegFrameReader(
+        url,
+        fps=5.0,
+        hwaccel="vaapi",
+        backoff_initial_s=0.05,
+        backoff_max_s=0.1,
+    )
+    reader2.start()
+    try:
+        item2 = reader2.read(timeout_s=2.0)
+        assert item2 is not None
+    finally:
+        reader2.stop()
+
+    assert len(spawned) >= 1
+    assert "-hwaccel" not in spawned[0].cmd
+    assert spawned[0].stdout.was_closed is True
+    assert spawned[0].stderr.was_closed is True
+
+    # Clearing fallback cache allows VAAPI attempt again
+    clear_hwaccel_fallback_cache(url)
+    spawned.clear()
+    reader3 = FFmpegFrameReader(
+        url,
+        fps=5.0,
+        hwaccel="vaapi",
+        backoff_initial_s=0.05,
+        backoff_max_s=0.1,
+    )
+    reader3.start()
+    try:
+        item3 = reader3.read(timeout_s=2.0)
+        assert item3 is not None
+    finally:
+        reader3.stop()
+    assert "-hwaccel" in spawned[0].cmd
+
+
+def test_reader_stopped_during_ffprobe_never_spawns_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_dimensions_cache()
+    clear_hwaccel_fallback_cache()
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    popen_called = False
+
+    def slow_probe(url, **kwargs):
+        probe_started.set()
+        release_probe.wait(timeout=2.0)
+        return (640, 480)
+
+    def fail_popen(cmd, **kwargs):
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("Popen should never be called after stop()")
+
+    monkeypatch.setattr("ha_vision_engine.vision.stream.probe_stream_dimensions", slow_probe)
+    monkeypatch.setattr("ha_vision_engine.vision.stream.subprocess.Popen", fail_popen)
+
+    reader = FFmpegFrameReader("rtsp://10.0.0.10:554/slow_probe", fps=3.0)
+    reader.start()
+    assert probe_started.wait(timeout=2.0)
+    # Signal stop while probe is still blocking, then unblock probe
+    stop_thread = threading.Thread(target=reader.stop)
+    stop_thread.start()
+    release_probe.set()
+    stop_thread.join(timeout=2.0)
+    assert popen_called is False

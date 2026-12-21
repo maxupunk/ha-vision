@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -77,6 +78,11 @@ class BestShotSelector:
     def update_settings(self, settings: VisionSettings) -> None:
         """Apply updated quality and window thresholds."""
         self._settings = settings
+
+    @property
+    def all_tracks_recognized(self) -> bool:
+        """True when at least one track is active and every active track is recognized."""
+        return bool(self._tracks) and all(track.recognized for track in self._tracks.values())
 
     def reset(self) -> None:
         """Clear all active face tracks."""
@@ -161,8 +167,11 @@ class BestShotSelector:
         frame_bgr: NDArray[np.uint8],
         detections: list[FaceDetection],
         ts: float,
+        *,
+        mono_ts: float | None = None,
     ) -> list[BestShotCandidate]:
         """Update face tracks with ``detections`` at ``ts`` and return finalized best shots."""
+        now_mono = float(ts) if mono_ts is None else float(mono_ts)
         ready: list[BestShotCandidate] = []
         matched_track_ids: set[int] = set()
         active_tracks = list(self._tracks.values())
@@ -203,8 +212,8 @@ class BestShotSelector:
                 )
                 track = _FaceTrack(
                     track_id=self._next_track_id,
-                    first_ts=ts,
-                    last_ts=ts,
+                    first_ts=now_mono,
+                    last_ts=now_mono,
                     last_bbox=det.bbox,
                     last_landmarks=det.landmarks.copy(),
                     last_aligned_gray=aligned_gray,
@@ -226,7 +235,7 @@ class BestShotSelector:
                 )
                 if self._require_bracket:
                     self._resolve_pending(track, quality.motion)
-                track.last_ts = ts
+                track.last_ts = now_mono
                 track.last_bbox = det.bbox
                 track.last_landmarks = det.landmarks.copy()
                 track.last_aligned_gray = aligned_gray
@@ -248,7 +257,7 @@ class BestShotSelector:
                     self._consider_best(track, candidate)
 
             if not track.recognized and track.best_candidate is not None:
-                window_elapsed = (ts - track.first_ts) >= self._settings.best_shot_window_s
+                window_elapsed = (now_mono - track.first_ts) >= self._settings.best_shot_window_s
                 enough_samples = track.candidate_count >= self._max_candidates
                 if window_elapsed or enough_samples:
                     ready.append(track.best_candidate)
@@ -262,7 +271,7 @@ class BestShotSelector:
         for track_id, track in self._tracks.items():
             if track_id in matched_track_ids:
                 continue
-            if (ts - track.last_ts) >= self._stale_timeout_s:
+            if (now_mono - track.last_ts) >= self._stale_timeout_s:
                 if not track.recognized and track.best_candidate is not None:
                     ready.append(track.best_candidate)
                     track.recognized = True
@@ -272,7 +281,7 @@ class BestShotSelector:
             elif (
                 not track.recognized
                 and track.best_candidate is not None
-                and (ts - track.first_ts) >= self._settings.best_shot_window_s
+                and (now_mono - track.first_ts) >= self._settings.best_shot_window_s
             ):
                 ready.append(track.best_candidate)
                 track.recognized = True
@@ -304,7 +313,7 @@ class RecognitionCooldown:
     """Suppresses redundant recognition events per camera for known and unknown faces.
 
     - Known faces: per ``(camera_id, person_id)``, suppressed within ``cooldown_s``
-      unless match score improves.
+      unless match score improves by at least ``known_score_delta`` (default ``+0.05``).
     - Unknown faces (``match.person_id is None``) when ``embedding`` is supplied:
       tracks recent unknown ``(ts, embedding, quality_score)`` entries per camera within
       ``cooldown_s``. If an active entry has cosine similarity ``>= 0.65``, suppresses
@@ -315,10 +324,12 @@ class RecognitionCooldown:
         self,
         cooldown_s: float = 30.0,
         *,
+        known_score_delta: float = 0.05,
         unknown_similarity_threshold: float = 0.65,
         unknown_quality_delta: float = 0.08,
     ) -> None:
         self._cooldown_s = max(0.0, float(cooldown_s))
+        self._known_score_delta = max(0.0, float(known_score_delta))
         self._unknown_similarity_threshold = float(unknown_similarity_threshold)
         self._unknown_quality_delta = float(unknown_quality_delta)
         self._last_seen: dict[tuple[str, str], tuple[float, float]] = {}
@@ -331,22 +342,30 @@ class RecognitionCooldown:
         self,
         camera_id: str,
         match: Match,
-        ts: float,
+        ts: float | None = None,
         *,
         embedding: NDArray[np.float32] | None = None,
         quality_score: float = 0.0,
+        mono_ts: float | None = None,
     ) -> bool:
         """Return True if this recognition event should be emitted, recording state if so."""
+        now = (
+            mono_ts
+            if mono_ts is not None
+            else (time.monotonic() if ts is None else float(ts))
+        )
         if match.person_id is None:
-            return self._should_emit_unknown(camera_id, ts, embedding, quality_score)
+            return self._should_emit_unknown(camera_id, now, embedding, quality_score)
 
         key = (camera_id, match.person_id)
         prev = self._last_seen.get(key)
         if prev is not None:
             prev_ts, prev_score = prev
-            if (ts - prev_ts) < self._cooldown_s and match.score <= prev_score + 1e-6:
+            if (now - prev_ts) < self._cooldown_s and match.score < (
+                prev_score + self._known_score_delta - 1e-9
+            ):
                 return False
-        self._last_seen[key] = (ts, float(match.score))
+        self._last_seen[key] = (now, float(match.score))
         return True
 
     def _should_emit_unknown(
@@ -389,3 +408,8 @@ class RecognitionCooldown:
         for key in keys:
             self._last_seen.pop(key, None)
         self._recent_unknowns.pop(camera_id, None)
+
+    def clear(self) -> None:
+        """Clear all known and unknown cooldown state across all cameras."""
+        self._last_seen.clear()
+        self._recent_unknowns.clear()

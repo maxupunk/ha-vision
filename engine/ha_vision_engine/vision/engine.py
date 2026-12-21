@@ -16,8 +16,10 @@ from ha_vision_engine.contracts import (
     CameraConfig,
     FaceMatcher,
     FaceShot,
+    FaceValidationError,
     Match,
     MissingEnvVarError,
+    ModelsNotLoadedError,
     VisionEngineProtocol,
     VisionEvents,
     VisionSettings,
@@ -32,6 +34,7 @@ from ha_vision_engine.vision.geometry import (
     crop_face_with_margin,
     decode_jpeg,
     encode_jpeg,
+    encode_snapshot_jpeg,
 )
 from ha_vision_engine.vision.protocols import (
     FaceDetection,
@@ -42,7 +45,10 @@ from ha_vision_engine.vision.protocols import (
     PersonDetector,
 )
 from ha_vision_engine.vision.quality import evaluate_face_quality
-from ha_vision_engine.vision.stream import FFmpegFrameReaderFactory
+from ha_vision_engine.vision.stream import (
+    FFmpegFrameReaderFactory,
+    clear_hwaccel_fallback_cache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +138,9 @@ class VisionEngine(VisionEngineProtocol):
             or self._face_detector is None
             or self._face_embedder is None
         ):
-            raise RuntimeError(f"Vision models are not loaded: {self._load_error or 'unavailable'}")
+            raise ModelsNotLoadedError(
+                f"Vision models are not loaded: {self._load_error or 'unavailable'}"
+            )
         return self._person_detector, self._face_detector, self._face_embedder
 
     def _detect_persons(
@@ -206,31 +214,48 @@ class VisionEngine(VisionEngineProtocol):
 
     def update_settings(self, settings: VisionSettings) -> None:
         """Apply updated global vision settings to the engine and all workers."""
-        restart_workers = False
         with self._lock:
             prev_hwaccel = self._settings.hwaccel
             self._settings = settings
             restart_workers = prev_hwaccel != settings.hwaccel
             workers = list(self._workers.values())
-            cameras = list(self._cameras.values())
 
         set_threshold = getattr(self._matcher, "set_threshold", None)
         if callable(set_threshold):
             set_threshold(settings.recognition_threshold)
 
-        if restart_workers and cameras:
+        if restart_workers:
+            clear_hwaccel_fallback_cache()
             for worker in workers:
                 worker.stop()
+            stopped_set = set(workers)
             with self._lock:
+                if self._stopped:
+                    return
+                extra_workers = [w for w in self._workers.values() if w not in stopped_set]
+                current_cameras = list(self._cameras.values())
                 self._workers.clear()
-                new_workers = [self._build_worker(cam) for cam in cameras]
-                for cam, worker in zip(cameras, new_workers, strict=True):
+                new_workers = [self._build_worker(cam) for cam in current_cameras]
+                for cam, worker in zip(current_cameras, new_workers, strict=True):
                     self._workers[cam.id] = worker
+            for worker in extra_workers:
+                worker.stop()
             for worker in new_workers:
                 worker.start()
         else:
             for worker in workers:
                 worker.update_settings(settings)
+
+    def clear_cooldown(self, camera_id: str | None = None) -> None:
+        """Clear recognition cooldown state for one camera or all cameras."""
+        with self._lock:
+            if camera_id is None:
+                workers = list(self._workers.values())
+            else:
+                worker = self._workers.get(camera_id)
+                workers = [worker] if worker is not None else []
+        for worker in workers:
+            worker.clear_cooldown()
 
     def set_enabled(self, camera_id: str, enabled: bool) -> None:
         """Enable or disable processing for a single configured camera."""
@@ -341,7 +366,7 @@ class VisionEngine(VisionEngineProtocol):
                 camera_id=camera_id,
                 ts=cand.ts,
                 crop_jpeg=encode_jpeg(crop_bgr, quality=90),
-                snapshot_jpeg=encode_jpeg(cand.frame_bgr, quality=85),
+                snapshot_jpeg=encode_snapshot_jpeg(cand.frame_bgr, quality=85),
                 embedding=embedding,
                 quality=cand.quality,
                 bbox=cand.bbox,
@@ -356,7 +381,7 @@ class VisionEngine(VisionEngineProtocol):
         self._ensure_models()
         frame_bgr = decode_jpeg(jpeg)
         if frame_bgr is None:
-            return []
+            raise FaceValidationError("invalid_image", "Uploaded file is not a valid image.")
 
         with self._lock:
             settings = self._settings
@@ -367,7 +392,7 @@ class VisionEngine(VisionEngineProtocol):
             return []
 
         now = time.time()
-        snapshot_bytes = encode_jpeg(frame_bgr, quality=90)
+        snapshot_bytes = encode_snapshot_jpeg(frame_bgr, quality=90)
         shots: list[FaceShot] = []
 
         for det in detections:
@@ -380,7 +405,11 @@ class VisionEngine(VisionEngineProtocol):
                 settings=settings,
                 static=True,
             )
-            embedding = self._embed_face(aligned_bgr)
+            embedding = (
+                self._embed_face(aligned_bgr)
+                if quality.passed
+                else np.zeros(512, dtype=np.float32)
+            )
             crop_bgr = crop_face_with_margin(frame_bgr, det.bbox)
             shots.append(
                 FaceShot(

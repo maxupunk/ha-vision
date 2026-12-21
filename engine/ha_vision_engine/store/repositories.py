@@ -560,36 +560,77 @@ class FaceRepository:
             conn.execute("DELETE FROM faces WHERE id = ?", (face_id,))
         return existing
 
+    def get_latest_by_camera(self) -> dict[str, FaceRecord]:
+        """Return the most recent non-discarded face record per ``camera_id``."""
+        with self._db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    f.id,
+                    f.camera_id,
+                    f.ts,
+                    f.predicted_person_id,
+                    p.name AS predicted_person_name,
+                    f.confidence,
+                    f.embedding,
+                    f.crop_path,
+                    f.snapshot_path,
+                    f.quality_json,
+                    f.status
+                FROM faces f
+                LEFT JOIN persons p ON p.id = f.predicted_person_id
+                WHERE f.rowid IN (
+                    SELECT rowid FROM (
+                        SELECT
+                            rowid,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY camera_id ORDER BY ts DESC, rowid DESC
+                            ) AS rn
+                        FROM faces
+                        WHERE status != 'discarded'
+                    )
+                    WHERE rn = 1
+                )
+                """
+            ).fetchall()
+        return {str(r["camera_id"]): self._row_to_face(r) for r in rows}
+
     def prune(
         self,
         *,
         retention_days: int,
         max_review_faces: int,
         now: float | None = None,
+        delete_chunk_size: int = 500,
     ) -> list[str]:
         """Prune faces older than ``retention_days`` or exceeding ``max_review_faces``.
+
+        When ``retention_days <= 0``, age-based pruning is disabled so newly captured
+        pending faces are not deleted. Deletes are batched in chunks of ``delete_chunk_size``
+        to stay well below SQLite's variable limit.
 
         Returns relative image paths (crop and snapshot) of deleted rows.
         """
         current_ts = time.time() if now is None else now
-        cutoff_ts = current_ts - max(0, retention_days) * 86400.0
         max_keep = max(0, max_review_faces)
+        chunk_size = max(1, int(delete_chunk_size))
 
         deleted_paths: list[str] = []
         with self._db.transaction() as conn:
-            old_rows = conn.execute(
-                "SELECT id, crop_path, snapshot_path FROM faces WHERE ts < ?",
-                (cutoff_ts,),
-            ).fetchall()
-            if old_rows:
-                old_ids = [str(r["id"]) for r in old_rows]
-                for r in old_rows:
-                    if r["crop_path"]:
-                        deleted_paths.append(str(r["crop_path"]))
-                    if r["snapshot_path"]:
-                        deleted_paths.append(str(r["snapshot_path"]))
-                placeholders = ",".join("?" for _ in old_ids)
-                conn.execute(f"DELETE FROM faces WHERE id IN ({placeholders})", old_ids)
+            if retention_days > 0:
+                cutoff_ts = current_ts - retention_days * 86400.0
+                old_rows = conn.execute(
+                    "SELECT id, crop_path, snapshot_path FROM faces WHERE ts < ?",
+                    (cutoff_ts,),
+                ).fetchall()
+                if old_rows:
+                    old_ids = [str(r["id"]) for r in old_rows]
+                    for r in old_rows:
+                        if r["crop_path"]:
+                            deleted_paths.append(str(r["crop_path"]))
+                        if r["snapshot_path"]:
+                            deleted_paths.append(str(r["snapshot_path"]))
+                    _delete_faces_by_ids(conn, old_ids, chunk_size=chunk_size)
 
             overflow_rows = conn.execute(
                 """
@@ -607,8 +648,7 @@ class FaceRepository:
                         deleted_paths.append(str(r["crop_path"]))
                     if r["snapshot_path"]:
                         deleted_paths.append(str(r["snapshot_path"]))
-                placeholders = ",".join("?" for _ in overflow_ids)
-                conn.execute(f"DELETE FROM faces WHERE id IN ({placeholders})", overflow_ids)
+                _delete_faces_by_ids(conn, overflow_ids, chunk_size=chunk_size)
 
         return deleted_paths
 
@@ -639,3 +679,16 @@ class FaceRepository:
             quality=_decode_quality(row["quality_json"]),
             status=cast(FaceStatus, row["status"]),
         )
+
+
+def _delete_faces_by_ids(
+    conn: sqlite3.Connection,
+    face_ids: list[str],
+    *,
+    chunk_size: int = 500,
+) -> None:
+    """Batch-delete face rows by ID to avoid SQLite parameter limits."""
+    for start in range(0, len(face_ids), chunk_size):
+        chunk = face_ids[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        conn.execute(f"DELETE FROM faces WHERE id IN ({placeholders})", chunk)

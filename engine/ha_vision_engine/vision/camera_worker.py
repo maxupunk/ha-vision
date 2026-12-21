@@ -24,7 +24,11 @@ from ha_vision_engine.vision.bestshot import (
     BestShotSelector,
     RecognitionCooldown,
 )
-from ha_vision_engine.vision.geometry import crop_face_with_margin, encode_jpeg
+from ha_vision_engine.vision.geometry import (
+    crop_face_with_margin,
+    encode_jpeg,
+    encode_snapshot_jpeg,
+)
 from ha_vision_engine.vision.motion import MotionPrefilter
 from ha_vision_engine.vision.occupancy import OccupancyTracker
 from ha_vision_engine.vision.protocols import (
@@ -39,6 +43,7 @@ logger = logging.getLogger(__name__)
 RECORD_STREAM_TAIL_S = 5.0
 RECORD_STREAM_WARMUP_S = 0.5
 SNAPSHOT_CACHE_TTL_S = 1.0
+RECOGNIZED_FACE_INTERVAL_S = 1.0
 
 
 class InferenceProxy:
@@ -70,6 +75,7 @@ class CameraWorker:
         record_tail_s: float = RECORD_STREAM_TAIL_S,
         record_warmup_s: float = RECORD_STREAM_WARMUP_S,
         snapshot_cache_ttl_s: float = SNAPSHOT_CACHE_TTL_S,
+        recognized_face_interval_s: float = RECOGNIZED_FACE_INTERVAL_S,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._lock = threading.RLock()
@@ -83,6 +89,7 @@ class CameraWorker:
         self._record_tail_s = max(0.0, float(record_tail_s))
         self._record_warmup_s = max(0.0, float(record_warmup_s))
         self._snapshot_cache_ttl_s = max(0.0, float(snapshot_cache_ttl_s))
+        self._recognized_face_interval_s = max(0.0, float(recognized_face_interval_s))
         self._clock = clock
 
         self._motion = MotionPrefilter(
@@ -108,6 +115,8 @@ class CameraWorker:
         self._face_active: bool = False
         self._off_ts: float | None = None
         self._off_mono: float | None = None
+        self._last_face_infer_mono: float | None = None
+        self._last_face_infer_ts: float | None = None
 
         self._latest_frame_bgr: NDArray[np.uint8] | None = None
         self._latest_frame_seq: int = 0
@@ -132,12 +141,29 @@ class CameraWorker:
             return self._error
 
     def _set_status(self, status: CameraStatus, error: str | None = None) -> None:
+        reset_record = False
         with self._lock:
+            if status in ("offline", "error"):
+                self._occupancy.reset()
+                self._motion.reset()
+                self._best_shot.reset()
+                self._face_active = False
+                self._off_ts = None
+                self._off_mono = None
+                self._last_face_infer_mono = None
+                self._last_face_infer_ts = None
+                reset_record = True
             if status == self._status and error == self._error:
-                return
-            self._status = status
-            self._error = error
+                changed = False
+            else:
+                self._status = status
+                self._error = error
+                changed = True
             cam_id = self._config.id
+        if reset_record:
+            self._stop_record_reader()
+        if not changed:
+            return
         try:
             self._events.on_camera_status(cam_id, status, error)
         except Exception:
@@ -227,60 +253,76 @@ class CameraWorker:
         if enabled:
             self.start()
         else:
-            was_occupied = self._occupancy.occupied
             self.stop()
-            self._motion.reset()
-            self._occupancy.reset()
-            self._best_shot.reset()
+            with self._lock:
+                was_occupied = self._occupancy.occupied
+                self._motion.reset()
+                self._occupancy.reset()
+                self._best_shot.reset()
+                self._face_active = False
+                self._off_ts = None
+                self._off_mono = None
+                self._last_face_infer_mono = None
+                self._last_face_infer_ts = None
             self._clear_latest_frame()
-            self._face_active = False
-            self._off_ts = None
-            self._off_mono = None
             if was_occupied:
                 self._emit_state(False, 0, self._clock())
             self._set_status("disabled", None)
+
+    def clear_cooldown(self) -> None:
+        """Clear recognition cooldown state for this camera worker."""
+        with self._lock:
+            self._cooldown.clear()
 
     def update_config_in_place(self, config: CameraConfig) -> None:
         """Update non-stream camera parameters without tearing down active readers."""
         with self._lock:
             self._config = config
-        self._motion.update_params(config.motion_threshold, config.heartbeat_s)
-        self._occupancy.update_params(config.min_frames_on, config.off_delay_s)
+            self._motion.update_params(config.motion_threshold, config.heartbeat_s)
+            self._occupancy.update_params(config.min_frames_on, config.off_delay_s)
 
     def update_settings(self, settings: VisionSettings) -> None:
         with self._lock:
             self._settings = settings
-        self._best_shot.update_settings(settings)
-        self._cooldown.update_cooldown(settings.recognition_cooldown_s)
+            self._best_shot.update_settings(settings)
+            self._cooldown.update_cooldown(settings.recognition_cooldown_s)
 
     def _stop_record_reader(self) -> None:
-        reader = self._record_reader
-        self._record_reader = None
-        self._record_first_ts = None
-        self._record_first_mono = None
+        with self._lock:
+            reader = self._record_reader
+            self._record_reader = None
+            self._record_first_ts = None
+            self._record_first_mono = None
+            cam_id = self._config.id
         if reader is not None:
             try:
                 reader.stop()
             except Exception:
-                logger.exception("Failed stopping record stream for camera %s", self._config.id)
+                logger.exception("Failed stopping record stream for camera %s", cam_id)
 
     def _stop_readers(self) -> None:
         self._stop_record_reader()
-        detect = self._detect_reader
-        self._detect_reader = None
+        with self._lock:
+            detect = self._detect_reader
+            self._detect_reader = None
+            cam_id = self._config.id
         if detect is not None:
             try:
                 detect.stop()
             except Exception:
-                logger.exception("Failed stopping detect stream for camera %s", self._config.id)
+                logger.exception("Failed stopping detect stream for camera %s", cam_id)
+
+    def _get_record_reader(self) -> FrameReader | None:
+        with self._lock:
+            return self._record_reader
 
     def _ensure_record_reader(self) -> None:
         with self._lock:
+            if self._stop_event.is_set() or self._record_reader is not None:
+                return
             cfg = self._config
             hwaccel = self._settings.hwaccel
         if not cfg.record_url or cfg.record_url == cfg.detect_url:
-            return
-        if self._record_reader is not None:
             return
         reader = self._reader_factory.create(
             cfg.record_url,
@@ -289,9 +331,19 @@ class CameraWorker:
             on_status=None,
         )
         reader.start()
-        self._record_first_ts = None
-        self._record_first_mono = None
-        self._record_reader = reader
+        discard_reader = False
+        with self._lock:
+            if self._stop_event.is_set() or self._record_reader is not None:
+                discard_reader = True
+            else:
+                self._record_first_ts = None
+                self._record_first_mono = None
+                self._record_reader = reader
+        if discard_reader:
+            try:
+                reader.stop()
+            except Exception:
+                logger.exception("Failed stopping surplus record stream for camera %s", cfg.id)
 
     def _is_record_warming_up(self, rec_ts: float) -> bool:
         """Skip initial record-stream frames to avoid H.264 decoder/auto-exposure smear."""
@@ -321,7 +373,12 @@ class CameraWorker:
         except Exception:
             logger.exception("Error dispatching on_person_detected for camera %s", self._config.id)
 
-    def _finalize_candidates(self, candidates: list[BestShotCandidate]) -> None:
+    def _finalize_candidates(
+        self,
+        candidates: list[BestShotCandidate],
+        *,
+        mono_ts: float | None = None,
+    ) -> None:
         if not candidates:
             return
         cam_id = self._config.id
@@ -331,20 +388,23 @@ class CameraWorker:
             try:
                 embedding = self._inference.embed_face(cand.aligned_bgr)
                 match: Match = self._matcher.match(embedding)
-                if not self._cooldown.should_emit(
-                    cam_id,
-                    match,
-                    cand.ts,
-                    embedding=embedding,
-                    quality_score=cand.quality.score,
-                ):
+                with self._lock:
+                    should_emit = self._cooldown.should_emit(
+                        cam_id,
+                        match,
+                        cand.ts,
+                        embedding=embedding,
+                        quality_score=cand.quality.score,
+                        mono_ts=mono_ts,
+                    )
+                if not should_emit:
                     continue
                 crop_bgr = crop_face_with_margin(cand.frame_bgr, cand.bbox)
                 shot = FaceShot(
                     camera_id=cam_id,
                     ts=cand.ts,
                     crop_jpeg=encode_jpeg(crop_bgr, quality=90),
-                    snapshot_jpeg=encode_jpeg(cand.frame_bgr, quality=85),
+                    snapshot_jpeg=encode_snapshot_jpeg(cand.frame_bgr, quality=85),
                     embedding=embedding,
                     quality=cand.quality,
                     bbox=cand.bbox,
@@ -353,13 +413,40 @@ class CameraWorker:
             except Exception:
                 logger.exception("Error finalizing best face shot for camera %s", cam_id)
 
-    def _process_face_frame(self, frame_bgr: NDArray[np.uint8], ts: float) -> None:
+    def _should_run_face_inference(self, frame_ts: float) -> bool:
+        """Throttle continuous face detection to ~1 Hz once all active tracks are recognized."""
+        if self._recognized_face_interval_s <= 0.0:
+            return True
         with self._lock:
+            if not (self._occupancy.occupied and self._best_shot.all_tracks_recognized):
+                return True
+            last_mono = self._last_face_infer_mono
+            last_ts = self._last_face_infer_ts
+        if last_mono is None:
+            return True
+        elapsed_mono = time.monotonic() - last_mono
+        elapsed_ts = (frame_ts - last_ts) if last_ts is not None else 0.0
+        return max(elapsed_mono, elapsed_ts) >= self._recognized_face_interval_s
+
+    def _process_face_frame(
+        self,
+        frame_bgr: NDArray[np.uint8],
+        ts: float,
+        *,
+        mono_ts: float | None = None,
+    ) -> None:
+        if not self._should_run_face_inference(ts):
+            return
+        now_mono = time.monotonic()
+        with self._lock:
+            self._last_face_infer_mono = now_mono
+            self._last_face_infer_ts = ts
             min_det_score = self._settings.min_det_score
         pre_thresh = min(0.25, max(0.05, min_det_score * 0.5))
         detections = self._inference.detect_faces(frame_bgr, pre_thresh)
-        ready = self._best_shot.process_frame(frame_bgr, detections, ts)
-        self._finalize_candidates(ready)
+        with self._lock:
+            ready = self._best_shot.process_frame(frame_bgr, detections, ts, mono_ts=mono_ts)
+        self._finalize_candidates(ready, mono_ts=mono_ts)
 
     def _run_loop(self) -> None:
         with self._lock:
@@ -372,8 +459,12 @@ class CameraWorker:
             hwaccel=hwaccel,
             on_status=self._set_status,
         )
-        self._detect_reader = detect_reader
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            self._detect_reader = detect_reader
         detect_reader.start()
+        use_mono_intervals = bool(getattr(detect_reader, "uses_monotonic_intervals", False))
 
         try:
             while not self._stop_event.is_set():
@@ -381,9 +472,8 @@ class CameraWorker:
                     cfg = self._config
 
                 has_dedicated_record = bool(cfg.record_url and cfg.record_url != cfg.detect_url)
-                read_timeout = (
-                    0.05 if (has_dedicated_record and self._record_reader is not None) else 0.25
-                )
+                rec_reader = self._get_record_reader() if has_dedicated_record else None
+                read_timeout = 0.05 if (has_dedicated_record and rec_reader is not None) else 0.25
 
                 detect_item = detect_reader.read(timeout_s=read_timeout)
                 frame_ts_seen: float | None = None
@@ -391,15 +481,32 @@ class CameraWorker:
                 if detect_item is not None:
                     frame_bgr, frame_ts = detect_item
                     frame_ts_seen = frame_ts
+                    mono_now = time.monotonic() if use_mono_intervals else None
                     self._store_latest_frame(frame_bgr)
-                    should_run, _motion = self._motion.should_infer(
-                        frame_bgr,
-                        frame_ts,
-                        is_occupied=(self._occupancy.occupied or self._occupancy.pending_on),
-                    )
+                    with self._lock:
+                        is_occ_or_pending = self._occupancy.occupied or self._occupancy.pending_on
+                        should_run, _motion = self._motion.should_infer(
+                            frame_bgr,
+                            frame_ts,
+                            is_occupied=is_occ_or_pending,
+                            mono_ts=mono_now,
+                        )
                     if should_run:
                         persons = self._inference.detect_persons(frame_bgr, cfg.person_confidence)
-                        occ = self._occupancy.update(len(persons), frame_ts)
+                        with self._lock:
+                            prev_count = self._occupancy.person_count
+                            occ = self._occupancy.update(len(persons), frame_ts, mono_ts=mono_now)
+                            if occ.turned_on or occ.person_count > prev_count:
+                                # Immediately restore full 5 Hz face detection on new arrival
+                                self._last_face_infer_mono = None
+                                self._last_face_infer_ts = None
+                            if occ.occupancy:
+                                self._face_active = True
+                                self._off_ts = None
+                                self._off_mono = None
+                            elif occ.turned_off and self._face_active:
+                                self._off_ts = frame_ts
+                                self._off_mono = time.monotonic()
                         if occ.changed:
                             self._emit_state(occ.occupancy, occ.person_count, frame_ts)
                         if (
@@ -408,48 +515,57 @@ class CameraWorker:
                             and (occ.turned_on or occ.count_changed)
                         ):
                             self._emit_person_detected(len(persons), frame_bgr, frame_ts)
-                        if occ.occupancy:
-                            self._face_active = True
-                            self._off_ts = None
-                            self._off_mono = None
-                            if has_dedicated_record:
-                                self._ensure_record_reader()
-                        elif occ.turned_off and self._face_active:
-                            self._off_ts = frame_ts
-                            self._off_mono = time.monotonic()
+                        if occ.occupancy and has_dedicated_record:
+                            self._ensure_record_reader()
 
                     # Single-stream fallback: run face pipeline on detect frame while active
-                    if not has_dedicated_record and self._face_active:
-                        self._process_face_frame(frame_bgr, frame_ts)
+                    with self._lock:
+                        single_face_active = not has_dedicated_record and self._face_active
+                    if single_face_active:
+                        self._process_face_frame(frame_bgr, frame_ts, mono_ts=mono_now)
 
                 # Dual-stream path: pull high-res face frames while record reader is active
-                if has_dedicated_record and self._record_reader is not None:
-                    rec_item = self._record_reader.read(timeout_s=0.02)
+                rec_reader = self._get_record_reader() if has_dedicated_record else None
+                if has_dedicated_record and rec_reader is not None:
+                    rec_item = rec_reader.read(timeout_s=0.02)
                     if rec_item is not None:
                         rec_frame, rec_ts = rec_item
                         frame_ts_seen = rec_ts
+                        rec_mono = (
+                            time.monotonic()
+                            if bool(getattr(rec_reader, "uses_monotonic_intervals", False))
+                            else None
+                        )
                         self._store_latest_frame(rec_frame)
                         if not self._is_record_warming_up(rec_ts):
-                            self._process_face_frame(rec_frame, rec_ts)
+                            self._process_face_frame(rec_frame, rec_ts, mono_ts=rec_mono)
 
                 # Shut down face tracking / record stream once occupancy OFF + tail elapsed
-                if not self._occupancy.occupied and self._face_active:
+                with self._lock:
+                    should_check_tail = not self._occupancy.occupied and self._face_active
+                    off_ts = self._off_ts
+                    off_mono = self._off_mono
+                if should_check_tail:
                     ts_elapsed = (
                         frame_ts_seen is not None
-                        and self._off_ts is not None
-                        and (frame_ts_seen - self._off_ts) >= self._record_tail_s
+                        and off_ts is not None
+                        and (frame_ts_seen - off_ts) >= self._record_tail_s
                     )
                     mono_elapsed = (
-                        self._off_mono is not None
-                        and (time.monotonic() - self._off_mono) >= self._record_tail_s
+                        off_mono is not None
+                        and (time.monotonic() - off_mono) >= self._record_tail_s
                     )
                     if ts_elapsed or mono_elapsed:
-                        flushed = self._best_shot.flush_all()
-                        self._finalize_candidates(flushed)
+                        with self._lock:
+                            flushed = self._best_shot.flush_all()
+                            self._face_active = False
+                            self._off_ts = None
+                            self._off_mono = None
+                            self._last_face_infer_mono = None
+                            self._last_face_infer_ts = None
+                        flush_mono = time.monotonic() if use_mono_intervals else None
+                        self._finalize_candidates(flushed, mono_ts=flush_mono)
                         self._stop_record_reader()
-                        self._face_active = False
-                        self._off_ts = None
-                        self._off_mono = None
         except Exception as exc:
             logger.exception("Unhandled error in camera worker %s", self._config.id)
             self._set_status("error", str(exc))

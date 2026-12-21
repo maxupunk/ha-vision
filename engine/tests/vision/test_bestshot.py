@@ -91,10 +91,12 @@ def test_recognition_cooldown_suppresses_duplicates_unless_confidence_improves()
 
     # First recognition emits
     assert cooldown.should_emit("lab", Match("maxuel", 0.62), ts=100.0) is True
-    # Duplicate with same or lower score within 30s is suppressed
+    # Duplicate with same, lower, or trivial (< +0.05) score bump within 30s is suppressed
     assert cooldown.should_emit("lab", Match("maxuel", 0.62), ts=110.0) is False
     assert cooldown.should_emit("lab", Match("maxuel", 0.55), ts=115.0) is False
-    # Improved confidence within cooldown IS allowed
+    assert cooldown.should_emit("lab", Match("maxuel", 0.66), ts=118.0) is False
+    # Meaningful confidence improvement (>= +0.05) within cooldown IS allowed
+    assert cooldown.should_emit("lab", Match("maxuel", 0.67), ts=119.0) is True
     assert cooldown.should_emit("lab", Match("maxuel", 0.78), ts=120.0) is True
     # Same score on a different camera IS allowed
     assert cooldown.should_emit("cozinha", Match("maxuel", 0.62), ts=121.0) is True
@@ -102,6 +104,10 @@ def test_recognition_cooldown_suppresses_duplicates_unless_confidence_improves()
     assert cooldown.should_emit("lab", Match("maxuel", 0.60), ts=155.0) is True
     # Unknown faces without embedding are not suppressed by known-person cooldown
     assert cooldown.should_emit("lab", Match(None, 0.30), ts=156.0) is True
+    # clear() resets all camera cooldowns immediately
+    assert cooldown.should_emit("lab", Match("maxuel", 0.60), ts=157.0) is False
+    cooldown.clear()
+    assert cooldown.should_emit("lab", Match("maxuel", 0.60), ts=157.5) is True
 
 
 def test_bracketed_stillness_selects_middle_frame_and_rejects_unbracketed() -> None:
@@ -226,3 +232,23 @@ def test_unknown_face_embedding_dedup_suppresses_duplicates_unless_quality_impro
         cooldown.should_emit("lab", unknown, ts=145.0, embedding=emb_a, quality_score=0.55)
         is True
     )
+
+
+def test_monotonic_interval_overrides_ntp_wall_clock_step() -> None:
+    cooldown = RecognitionCooldown(cooldown_s=10.0)
+    assert cooldown.should_emit("lab", Match("maxuel", 0.70), ts=1000.0, mono_ts=10.0) is True
+    # Wall clock steps backward by 500s, monotonic advances by 12s -> cooldown expired!
+    assert cooldown.should_emit("lab", Match("maxuel", 0.70), ts=500.0, mono_ts=22.0) is True
+
+    settings = VisionSettings(best_shot_window_s=0.3)
+    selector = BestShotSelector(settings, require_bracket=False)
+    img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    assert selector.all_tracks_recognized is False
+    assert (
+        selector.process_frame(img, [FaceDetection(bbox, 0.95, lm)], ts=1000.0, mono_ts=10.0) == []
+    )
+    # Wall clock steps backward, monotonic advances 0.4s >= 0.3s -> still finalizes!
+    ready = selector.process_frame(img, [FaceDetection(bbox, 0.95, lm)], ts=500.0, mono_ts=10.4)
+    assert len(ready) == 1
+    assert ready[0].ts == 500.0  # preserves wall-clock timestamp on candidate
+    assert selector.all_tracks_recognized is True

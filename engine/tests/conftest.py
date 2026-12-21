@@ -112,6 +112,7 @@ class FakeVisionEngine(VisionEngineProtocol):
         self.matcher = matcher
         self.cameras: list[CameraConfig] = []
         self.enabled_calls: list[tuple[str, bool]] = []
+        self.clear_cooldown_calls: list[str | None] = []
         self.identify_calls: list[tuple[str, float]] = []
         self.stopped = False
         self.models_loaded = True
@@ -130,6 +131,9 @@ class FakeVisionEngine(VisionEngineProtocol):
 
     def set_enabled(self, camera_id: str, enabled: bool) -> None:
         self.enabled_calls.append((camera_id, enabled))
+
+    def clear_cooldown(self, camera_id: str | None = None) -> None:
+        self.clear_cooldown_calls.append(camera_id)
 
     def identify(
         self,

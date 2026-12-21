@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from fastapi import FastAPI
@@ -166,9 +167,10 @@ def test_retention_prunes_expired_overflow_and_orphans_without_touching_samples(
             Match(None, 0.1),
         )
 
-    # Drop an orphan JPEG file on disk
+    # Drop an orphan JPEG file on disk (older than the 60s grace period)
     orphan_path = app.state.media.root / "face" / "orphan_file.jpg"
     orphan_path.write_bytes(make_jpeg())
+    os.utime(orphan_path, (now - 120.0, now - 120.0))
 
     stats = app.state.service.run_retention_once(now=now)
     assert stats["pruned_files"] == 4  # 2 pruned faces * (crop + snapshot)
@@ -306,4 +308,138 @@ def test_backwards_compat_legacy_quality_json_without_pitch(
     all_faces = client.get("/api/faces?status=pending").json()["items"]
     newest = next(f for f in all_faces if f["id"] != "legacy_face")
     assert newest["quality"]["pitch"] == 0.14
+
+
+def test_assign_face_prevents_double_click_and_updates_last_face_with_ws_event(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, app = api_env
+    client.put(
+        "/api/config",
+        json={
+            "settings": {"recognition_threshold": 0.45, "review_margin": 0.10},
+            "cameras": [
+                {
+                    "id": "laboratorio",
+                    "name": "Laboratório",
+                    "detect_url": "rtsp://10.0.0.10:554/ch4_sub",
+                }
+            ],
+        },
+    )
+    pid = client.post("/api/persons", json={"name": "Luadson"}).json()["id"]
+
+    engine.events.on_best_face(
+        make_shot(camera_id="laboratorio", seed=123, ts=5000.0),
+        Match(person_id=None, score=0.22),
+    )
+    face_id = client.get("/api/faces?status=pending").json()["items"][0]["id"]
+    snap_before = app.state.state_store.build_snapshot_message()
+    assert snap_before["cameras"]["laboratorio"]["last_face"]["known"] is False
+    assert snap_before["cameras"]["laboratorio"]["last_face"]["face_id"] == face_id
+
+    with client.websocket_connect("/api/ws") as ws:
+        ws.receive_json()  # initial snapshot
+        resp1 = client.post(f"/api/faces/{face_id}/assign", json={"person_id": pid})
+        assert resp1.status_code == 200
+
+        events = [ws.receive_json() for _ in range(3)]
+        types = [e["type"] for e in events]
+        assert "face_recognized" in types
+        assert "persons_changed" in types
+        assert "faces_changed" in types
+        face_evt = next(e for e in events if e["type"] == "face_recognized")
+        assert face_evt["camera"] == "laboratorio"
+        assert face_evt["known"] is True
+        assert face_evt["person_id"] == pid
+        assert face_evt["person"] == "Luadson"
+        assert face_evt["face_id"] == face_id
+
+    # RuntimeStateStore.last_face is updated immediately
+    snap_after = app.state.state_store.build_snapshot_message()
+    last_face = snap_after["cameras"]["laboratorio"]["last_face"]
+    assert last_face["known"] is True
+    assert last_face["person"] == "Luadson"
+    assert last_face["person_id"] == pid
+
+    # Second assign (double-click) returns 409 Conflict and does NOT create duplicate sample
+    resp2 = client.post(f"/api/faces/{face_id}/assign", json={"person_id": pid})
+    assert resp2.status_code == 409
+    assert len(client.get(f"/api/persons/{pid}/samples").json()) == 1
+
+
+def test_orphan_cleanup_grace_period_tmp_sweep_retention_zero_and_chunked_prune(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, app = api_env
+    now = 1_700_000_000.0
+
+    # 1. Orphan grace period (60s) & stale .jpg.tmp sweeping
+    fresh_orphan = app.state.media.root / "face" / "fresh_orphan.jpg"
+    old_orphan = app.state.media.root / "face" / "old_orphan.jpg"
+    fresh_tmp = app.state.media.root / "snapshot" / "in_flight.jpg.tmp"
+    old_tmp = app.state.media.root / "snapshot" / "stale_write.jpg.tmp"
+
+    for p in (fresh_orphan, old_orphan, fresh_tmp, old_tmp):
+        p.write_bytes(make_jpeg())
+
+    os.utime(fresh_orphan, (now - 10.0, now - 10.0))
+    os.utime(old_orphan, (now - 120.0, now - 120.0))
+    os.utime(fresh_tmp, (now - 10.0, now - 10.0))
+    os.utime(old_tmp, (now - 120.0, now - 120.0))
+
+    removed = app.state.media.cleanup_orphans(set(), grace_period_s=60.0, now=now)
+    assert removed == 2
+    assert fresh_orphan.exists()
+    assert fresh_tmp.exists()
+    assert not old_orphan.exists()
+    assert not old_tmp.exists()
+
+    # 2. retention_days == 0 must NOT wipe newly captured pending faces
+    client.put(
+        "/api/config",
+        json={"settings": {"retention_days": 0, "max_review_faces": 500}, "cameras": []},
+    )
+    engine.events.on_best_face(
+        make_shot(camera_id="lab", seed=200, ts=now - 5.0),
+        Match(None, 0.1),
+    )
+    stats_zero = app.state.service.run_retention_once(now=now)
+    assert stats_zero["pruned_files"] == 0
+    assert client.get("/api/faces?status=pending").json()["total"] == 1
+
+    # 3. Chunked delete handles > 500 expired faces cleanly
+    emb = make_embedding(201).tobytes()
+    with app.state.db.transaction() as conn:
+        conn.executemany(
+            """
+            INSERT INTO faces (
+                id, camera_id, ts, predicted_person_id, confidence,
+                embedding, crop_path, snapshot_path, quality_json, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    f"bulk_{i:04d}",
+                    "lab",
+                    now - 10 * 86400 + i,
+                    None,
+                    0.1,
+                    emb,
+                    f"face/bulk_{i:04d}.jpg",
+                    f"snapshot/bulk_{i:04d}.jpg",
+                    "{}",
+                    "pending",
+                )
+                for i in range(600)
+            ],
+        )
+    deleted_paths = app.state.service._face_repo.prune(
+        retention_days=3,
+        max_review_faces=500,
+        now=now,
+    )
+    assert len(deleted_paths) == 1200
+    assert client.get("/api/faces?status=all").json()["total"] == 1
 

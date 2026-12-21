@@ -171,6 +171,10 @@ class FakeFrameReader(FrameReader):
     def push(self, frame: NDArray[np.uint8], ts: float | None = None) -> None:
         self._queue.put((frame, time.time() if ts is None else ts))
 
+    def emit_status(self, status: CameraStatus, error: str | None = None) -> None:
+        if self._on_status is not None:
+            self._on_status(status, error)
+
     def start(self) -> None:
         self._running = True
         self.started_count += 1

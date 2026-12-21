@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from collections.abc import Callable
 
 from ha_vision_engine.contracts import CameraStatus, FaceShot, Match, VisionSettings
 from ha_vision_engine.store import FaceRepository, MediaStore, PersonRepository
 
+from .face_recorder import FaceObservationRecorder
 from .redaction import redact_text
 from .state import RuntimeStateStore
 from .ws_hub import WebSocketHub
@@ -28,13 +28,17 @@ class EngineEventBridge:
         faces: FaceRepository,
         media: MediaStore,
         get_settings: Callable[[], VisionSettings],
+        face_recorder: FaceObservationRecorder | None = None,
     ) -> None:
         self._state = state_store
         self._ws = ws_hub
-        self._persons = persons
-        self._faces = faces
-        self._media = media
         self._get_settings = get_settings
+        self._recorder = face_recorder or FaceObservationRecorder(
+            persons=persons,
+            faces=faces,
+            media=media,
+            state_store=state_store,
+        )
 
     def on_state(
         self,
@@ -78,50 +82,10 @@ class EngineEventBridge:
 
     def on_best_face(self, shot: FaceShot, match: Match) -> None:
         """Handle a passing best-shot face, persisting to review queue when needed."""
-        settings = self._get_settings()
-        known = match.person_id is not None
-        person_name: str | None = None
-        if match.person_id is not None:
-            person = self._persons.get_person(match.person_id)
-            if person is not None:
-                person_name = person.name
-            else:
-                known = False
-
-        face_id: str | None = None
-        needs_review = (not known) or (
-            float(match.score) < settings.recognition_threshold + settings.review_margin
-        )
-        if needs_review:
-            face_id = self._save_review_face(
-                shot=shot,
-                predicted_person_id=match.person_id if known else None,
-                confidence=float(match.score),
-            )
-
-        last_face = {
-            "person_id": match.person_id if known else None,
-            "person": person_name,
-            "confidence": round(float(match.score), 4),
-            "known": known,
-            "face_id": face_id,
-            "ts": float(shot.ts),
-        }
-        self._state.set_latest_face(
-            shot.camera_id,
-            crop_jpeg=shot.crop_jpeg,
-            last_face=last_face,
-            ts=float(shot.ts),
-        )
-
-        self._ws.publish_from_thread(
-            {
-                "type": "face_recognized",
-                "camera": shot.camera_id,
-                **last_face,
-            }
-        )
-        if face_id is not None:
+        obs = self._recorder.record(shot, match, self._get_settings())
+        self._recorder.update_runtime_last_face(obs)
+        self._ws.publish_from_thread(obs.to_ws_event())
+        if obs.face_id is not None:
             self._ws.publish_from_thread({"type": "faces_changed"})
 
     def on_camera_status(
@@ -141,27 +105,3 @@ class EngineEventBridge:
                 "error": safe_error,
             }
         )
-
-    def _save_review_face(
-        self,
-        *,
-        shot: FaceShot,
-        predicted_person_id: str | None,
-        confidence: float,
-    ) -> str:
-        face_id = uuid.uuid4().hex
-        crop_path = self._media.save_jpeg("face", face_id, shot.crop_jpeg)
-        snapshot_path = self._media.save_jpeg("snapshot", face_id, shot.snapshot_jpeg)
-        self._faces.create_face(
-            face_id=face_id,
-            camera_id=shot.camera_id,
-            ts=float(shot.ts),
-            predicted_person_id=predicted_person_id,
-            confidence=confidence,
-            embedding=shot.embedding,
-            crop_path=crop_path,
-            snapshot_path=snapshot_path,
-            quality=shot.quality.to_dict(),
-            status="pending",
-        )
-        return face_id

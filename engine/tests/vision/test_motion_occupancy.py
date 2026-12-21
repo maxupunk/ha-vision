@@ -82,3 +82,18 @@ def test_occupancy_hysteresis_min_frames_on_and_off_delay() -> None:
     assert u8.occupancy is False
     assert u8.turned_off is True
     assert u8.person_count == 0
+
+
+def test_motion_and_occupancy_support_monotonic_timestamps_under_ntp_step() -> None:
+    prefilter = MotionPrefilter(motion_threshold=0.02, heartbeat_s=5.0)
+    static_frame = np.full((180, 320, 3), 100, dtype=np.uint8)
+    assert prefilter.should_infer(static_frame, ts=1000.0, is_occupied=False, mono_ts=10.0)[0]
+    # Wall clock jumps backward, monotonic advances +6s -> heartbeat still triggers
+    assert prefilter.should_infer(static_frame, ts=500.0, is_occupied=False, mono_ts=16.0)[0]
+
+    tracker = OccupancyTracker(min_frames_on=1, off_delay_s=5.0)
+    assert tracker.update(1, ts=1000.0, mono_ts=10.0).occupancy is True
+    # Wall clock jumps backward, monotonic advances +6s -> turns off cleanly
+    u_off = tracker.update(0, ts=500.0, mono_ts=16.0)
+    assert u_off.occupancy is False
+    assert u_off.turned_off is True

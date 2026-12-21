@@ -23,6 +23,7 @@ from ha_vision_engine.contracts import (
 from ha_vision_engine.services import (
     EngineEventBridge,
     FaceIndexProtocol,
+    FaceObservationRecorder,
     RuntimeStateStore,
     VisionService,
     WebSocketHub,
@@ -168,6 +169,13 @@ def create_app(
         svc = service_holder.get("service")
         return svc.get_current_settings() if svc is not None else default_settings
 
+    face_recorder = FaceObservationRecorder(
+        persons=person_repo,
+        faces=face_repo,
+        media=media,
+        state_store=state_store,
+    )
+
     event_bridge = EngineEventBridge(
         state_store=state_store,
         ws_hub=ws_hub,
@@ -175,6 +183,7 @@ def create_app(
         faces=face_repo,
         media=media,
         get_settings=_get_live_settings,
+        face_recorder=face_recorder,
     )
 
     factory = engine_factory or _build_default_engine_factory(resolved_models_dir)
@@ -191,6 +200,7 @@ def create_app(
         face_index=resolved_index,
         engine=engine,
         default_settings=default_settings,
+        face_recorder=face_recorder,
     )
     service_holder["service"] = service
 

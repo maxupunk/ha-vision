@@ -25,3 +25,7 @@ class BadRequestError(ServiceError):
 
 class InvalidInputError(ServiceError):
     """Semantically invalid input payload (HTTP 422)."""
+
+
+class ServiceUnavailableError(ServiceError):
+    """Dependent runtime resource (e.g. ML models) is unavailable (HTTP 503)."""

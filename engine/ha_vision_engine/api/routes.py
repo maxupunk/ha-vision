@@ -20,16 +20,18 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse
 
-from ha_vision_engine.contracts import FaceValidationError
+from ha_vision_engine.contracts import FaceValidationError, ModelsNotLoadedError
 from ha_vision_engine.services import (
     BadRequestError,
     ConflictError,
     InvalidInputError,
     NotFoundError,
     RuntimeStateStore,
+    ServiceUnavailableError,
     VisionService,
     WebSocketHub,
 )
+from ha_vision_engine.services.vision_service import MAX_UPLOAD_BYTES
 from ha_vision_engine.store.media import InvalidImageReferenceError
 
 from .auth import is_ws_authorized, verify_api_key
@@ -99,6 +101,26 @@ def register_exception_handlers(app: FastAPI) -> None:
             content={"detail": str(exc)},
         )
 
+    @app.exception_handler(ModelsNotLoadedError)
+    async def _handle_models_not_loaded(
+        _: Request,
+        exc: ModelsNotLoadedError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(ServiceUnavailableError)
+    async def _handle_service_unavailable(
+        _: Request,
+        exc: ServiceUnavailableError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": exc.detail},
+        )
+
 
 # ----------------------------------------------------------------------
 # Public Health Endpoint
@@ -131,7 +153,7 @@ async def websocket_stream(websocket: WebSocket) -> None:
     try:
         while True:
             await websocket.receive_text()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         ws_hub.disconnect(websocket)
@@ -271,6 +293,20 @@ async def list_samples(
     return service.list_samples(person_id)
 
 
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    """Read an uploaded file in chunks, stopping at ``max_bytes + 1`` to prevent OOM."""
+    chunks: list[bytes] = []
+    total = 0
+    limit = max_bytes + 1
+    while total < limit:
+        chunk = await file.read(min(65536, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
+
+
 @_auth_router.post(
     "/api/persons/{person_id}/samples",
     status_code=status.HTTP_201_CREATED,
@@ -282,7 +318,7 @@ async def upload_sample(
     service: VisionService = Depends(_get_service),
 ) -> dict[str, Any]:
     """Upload a training photo validated by static face quality gates."""
-    image_bytes = await file.read()
+    image_bytes = await _read_upload_bounded(file, MAX_UPLOAD_BYTES)
     return await service.upload_sample(
         person_id,
         image_bytes=image_bytes,

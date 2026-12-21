@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import subprocess
 import threading
@@ -25,10 +26,16 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ANALYZE_DURATION_US = 500_000
 DEFAULT_PROBE_SIZE_BYTES = 500_000
+RETRY_ANALYZE_DURATION_US = 1_500_000
+RETRY_PROBE_SIZE_BYTES = 2_000_000
 DEFAULT_DIMENSIONS_CACHE_TTL_S = 300.0
+DEFAULT_HWACCEL_FALLBACK_TTL_S = 3600.0
 
 _DIMENSIONS_CACHE_LOCK = threading.Lock()
 _DIMENSIONS_CACHE: dict[str, tuple[tuple[int, int], float]] = {}
+
+_HWACCEL_FALLBACK_LOCK = threading.Lock()
+_HWACCEL_FALLBACK_CACHE: dict[str, tuple[str, float]] = {}
 
 
 def clear_dimensions_cache(url: str | None = None) -> None:
@@ -38,6 +45,36 @@ def clear_dimensions_cache(url: str | None = None) -> None:
             _DIMENSIONS_CACHE.clear()
         else:
             _DIMENSIONS_CACHE.pop(url, None)
+
+
+def clear_hwaccel_fallback_cache(url: str | None = None) -> None:
+    """Clear cached hwaccel fallbacks for one URL or all URLs."""
+    with _HWACCEL_FALLBACK_LOCK:
+        if url is None:
+            _HWACCEL_FALLBACK_CACHE.clear()
+        else:
+            _HWACCEL_FALLBACK_CACHE.pop(url, None)
+
+
+def _get_cached_hwaccel_fallback(
+    url: str,
+    ttl_s: float = DEFAULT_HWACCEL_FALLBACK_TTL_S,
+) -> str | None:
+    now = time.monotonic()
+    with _HWACCEL_FALLBACK_LOCK:
+        entry = _HWACCEL_FALLBACK_CACHE.get(url)
+        if entry is None:
+            return None
+        hwaccel, cached_at = entry
+        if (now - cached_at) > ttl_s:
+            _HWACCEL_FALLBACK_CACHE.pop(url, None)
+            return None
+        return hwaccel
+
+
+def _set_cached_hwaccel_fallback(url: str, hwaccel: str) -> None:
+    with _HWACCEL_FALLBACK_LOCK:
+        _HWACCEL_FALLBACK_CACHE[url] = (hwaccel, time.monotonic())
 
 
 def _get_cached_dimensions(url: str, ttl_s: float) -> tuple[int, int] | None:
@@ -105,12 +142,14 @@ def build_ffmpeg_cmd(
     vaapi_device: str = "/dev/dri/renderD128",
     analyzeduration_us: int = DEFAULT_ANALYZE_DURATION_US,
     probesize_bytes: int = DEFAULT_PROBE_SIZE_BYTES,
+    threads: int | None = None,
 ) -> list[str]:
     """Build low-latency ``ffmpeg`` command decoding a stream to raw ``bgr24`` frames.
 
     Expands ``{HA_VISION_*}`` placeholders solely in the returned command list.
     """
     expanded_url = expand_env_placeholders(url)
+    resolved_threads = threads if threads is not None else (1 if hwaccel == "vaapi" else 2)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     if _is_rtsp_url(expanded_url):
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", str(timeout_us)])
@@ -128,7 +167,7 @@ def build_ffmpeg_cmd(
     )
     if hwaccel == "vaapi":
         cmd.extend(["-hwaccel", "vaapi", "-hwaccel_device", vaapi_device])
-    cmd.extend(["-i", expanded_url])
+    cmd.extend(["-threads", str(max(1, int(resolved_threads))), "-i", expanded_url])
     if fps > 0:
         cmd.extend(["-vf", f"fps={fps:.3f}"])
     cmd.extend(
@@ -152,13 +191,20 @@ def probe_stream_dimensions(
     timeout_s: float = 10.0,
     use_cache: bool = True,
     cache_ttl_s: float = DEFAULT_DIMENSIONS_CACHE_TTL_S,
+    analyzeduration_us: int = DEFAULT_ANALYZE_DURATION_US,
+    probesize_bytes: int = DEFAULT_PROBE_SIZE_BYTES,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[int, int]:
     """Probe ``(width, height)`` of a video/RTSP stream via ``ffprobe``, with caching.
 
     All error messages are sanitized to redact embedded URL credentials before raising.
     """
-    cmd = build_ffprobe_cmd(url, timeout_us=int(timeout_s * 1_000_000))
+    cmd = build_ffprobe_cmd(
+        url,
+        timeout_us=int(timeout_s * 1_000_000),
+        analyzeduration_us=analyzeduration_us,
+        probesize_bytes=probesize_bytes,
+    )
     if use_cache:
         cached = _get_cached_dimensions(url, cache_ttl_s)
         if cached is not None:
@@ -194,8 +240,8 @@ def probe_stream_dimensions(
     raise RuntimeError("ffprobe returned no valid video dimensions")
 
 
-def _read_exact(stream, num_bytes: int) -> bytes | None:
-    """Read exactly ``num_bytes`` from a binary pipe, or return ``None`` on EOF."""
+def _read_exact(stream, num_bytes: int) -> bytearray | None:
+    """Read exactly ``num_bytes`` from a binary pipe into a fresh bytearray, or None on EOF."""
     buf = bytearray(num_bytes)
     view = memoryview(buf)
     offset = 0
@@ -206,7 +252,7 @@ def _read_exact(stream, num_bytes: int) -> bytes | None:
         n = len(chunk)
         view[offset : offset + n] = chunk
         offset += n
-    return bytes(buf)
+    return buf
 
 
 def _start_stderr_drainer(
@@ -241,6 +287,8 @@ class FFmpegFrameReader(FrameReader):
     with exponential backoff when the stream drops.
     """
 
+    uses_monotonic_intervals: bool = True
+
     def __init__(
         self,
         url: str,
@@ -253,6 +301,7 @@ class FFmpegFrameReader(FrameReader):
         backoff_max_s: float = 30.0,
         vaapi_device: str = "/dev/dri/renderD128",
         fixed_dimensions: tuple[int, int] | None = None,
+        hwaccel_fallback_ttl_s: float = DEFAULT_HWACCEL_FALLBACK_TTL_S,
     ) -> None:
         self._url = url
         self._safe_url = redact_url(url)
@@ -264,6 +313,7 @@ class FFmpegFrameReader(FrameReader):
         self._backoff_max_s = max(self._backoff_initial_s, float(backoff_max_s))
         self._vaapi_device = vaapi_device
         self._fixed_dimensions = fixed_dimensions
+        self._hwaccel_fallback_ttl_s = max(0.0, float(hwaccel_fallback_ttl_s))
 
         self._stop_event = threading.Event()
         self._cond = threading.Condition()
@@ -346,18 +396,33 @@ class FFmpegFrameReader(FrameReader):
         if proc is None:
             return
         try:
-            proc.terminate()
-            proc.wait(timeout=2.0)
-        except Exception:
             try:
-                proc.kill()
-                proc.wait(timeout=1.0)
+                proc.terminate()
+                proc.wait(timeout=2.0)
             except Exception:
-                pass
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        finally:
+            if proc.stdout is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+            if proc.stderr is not None:
+                with contextlib.suppress(Exception):
+                    proc.stderr.close()
 
     def _run_loop(self) -> None:
         backoff = self._backoff_initial_s
         effective_hwaccel = self._hwaccel
+        use_retry_probe = False
+        if effective_hwaccel != "none":
+            cached_hwaccel = _get_cached_hwaccel_fallback(
+                self._url,
+                ttl_s=self._hwaccel_fallback_ttl_s,
+            )
+            if cached_hwaccel is not None:
+                effective_hwaccel = cached_hwaccel
+                use_retry_probe = True
         use_probe_cache = True
 
         while not self._stop_event.is_set():
@@ -365,6 +430,12 @@ class FFmpegFrameReader(FrameReader):
             stderr_lines: deque[str] = deque(maxlen=20)
             stderr_thread: threading.Thread | None = None
             try:
+                analyze_us = (
+                    RETRY_ANALYZE_DURATION_US if use_retry_probe else DEFAULT_ANALYZE_DURATION_US
+                )
+                probe_bytes = (
+                    RETRY_PROBE_SIZE_BYTES if use_retry_probe else DEFAULT_PROBE_SIZE_BYTES
+                )
                 if self._fixed_dimensions is not None:
                     width, height = self._fixed_dimensions
                 else:
@@ -372,6 +443,8 @@ class FFmpegFrameReader(FrameReader):
                         self._url,
                         timeout_s=self._timeout_s,
                         use_cache=use_probe_cache,
+                        analyzeduration_us=analyze_us,
+                        probesize_bytes=probe_bytes,
                     )
                 frame_bytes = width * height * 3
 
@@ -381,6 +454,8 @@ class FFmpegFrameReader(FrameReader):
                     hwaccel=effective_hwaccel,
                     timeout_us=int(self._timeout_s * 1_000_000),
                     vaapi_device=self._vaapi_device,
+                    analyzeduration_us=analyze_us,
+                    probesize_bytes=probe_bytes,
                 )
                 logger.info(
                     "Starting FFmpeg reader for %s (%dx%d @ %.1f fps, hwaccel=%s)",
@@ -390,13 +465,15 @@ class FFmpegFrameReader(FrameReader):
                     self._fps,
                     effective_hwaccel,
                 )
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=frame_bytes * 2,
-                )
                 with self._proc_lock:
+                    if self._stop_event.is_set():
+                        break
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=frame_bytes * 2,
+                    )
                     self._proc = proc
 
                 stderr_thread = _start_stderr_drainer(
@@ -413,7 +490,7 @@ class FFmpegFrameReader(FrameReader):
                     raw = _read_exact(stdout, frame_bytes)
                     if raw is None:
                         break
-                    frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+                    frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
                     if not got_frame:
                         got_frame = True
                         use_probe_cache = True
@@ -430,19 +507,22 @@ class FFmpegFrameReader(FrameReader):
 
                 err_line = stderr_lines[-1] if stderr_lines else "stream ended"
 
+                if not got_frame and effective_hwaccel == "vaapi":
+                    logger.warning(
+                        "VAAPI decode failed for %s (%s); caching software fallback",
+                        self._safe_url,
+                        err_line,
+                    )
+                    _set_cached_hwaccel_fallback(self._url, "none")
+                    effective_hwaccel = "none"
+                    use_retry_probe = True
+                    continue
+
                 if not got_frame:
                     # Invalidate cached dimensions in case stream resolution changed
                     clear_dimensions_cache(self._url)
                     use_probe_cache = False
-
-                if not got_frame and effective_hwaccel == "vaapi":
-                    logger.warning(
-                        "VAAPI decode failed for %s (%s); falling back to software decode",
-                        self._safe_url,
-                        err_line,
-                    )
-                    effective_hwaccel = "none"
-                    continue
+                    use_retry_probe = True
 
                 logger.warning(
                     "FFmpeg stream %s disconnected (%s); reconnecting in %.1fs",

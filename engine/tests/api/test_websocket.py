@@ -110,3 +110,59 @@ def test_websocket_snapshot_and_worker_thread_events(
         assert lab["last_face"]["person"] == "Maxuel"
         assert lab["last_person_ts"] == 1700000010.5
         assert lab["last_face_ts"] == 1700000011.0
+
+
+async def test_ws_hub_broadcast_is_concurrent_and_evicts_timed_out_clients() -> None:
+    import asyncio
+    import time
+
+    from ha_vision_engine.services.ws_hub import WebSocketHub
+
+    hub = WebSocketHub(send_timeout_s=0.15)
+
+    class HealthyWS:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+            self.closed = False
+
+        async def accept(self) -> None:
+            pass
+
+        async def send_json(self, msg: dict) -> None:
+            self.sent.append(msg)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class StuckWS:
+        def __init__(self) -> None:
+            self.closed = False
+            self._connected = False
+
+        async def accept(self) -> None:
+            pass
+
+        async def send_json(self, msg: dict) -> None:
+            if not self._connected:
+                self._connected = True
+                return
+            await asyncio.sleep(5.0)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    healthy = HealthyWS()
+    stuck = StuckWS()
+    await hub.connect(healthy, {"type": "snapshot"})  # type: ignore[arg-type]
+    await hub.connect(stuck, {"type": "snapshot"})  # type: ignore[arg-type]
+    assert hub.connection_count == 2
+
+    start = time.monotonic()
+    await hub.broadcast({"type": "faces_changed"})
+    elapsed = time.monotonic() - start
+
+    # Broadcast finished in ~0.15s (not 5.0s), healthy client received it, stuck client evicted
+    assert elapsed < 1.0
+    assert healthy.sent[-1] == {"type": "faces_changed"}
+    assert stuck.closed is True
+    assert hub.connection_count == 1

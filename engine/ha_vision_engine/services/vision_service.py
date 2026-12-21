@@ -18,7 +18,6 @@ from ha_vision_engine import __version__
 from ha_vision_engine.contracts import (
     CameraConfig,
     FaceMatcher,
-    FaceShot,
     VisionEngineProtocol,
     VisionSettings,
     select_single_face,
@@ -37,6 +36,7 @@ from ha_vision_engine.store import (
 from ha_vision_engine.store.repositories import DuplicatePersonError
 
 from .errors import BadRequestError, ConflictError, InvalidInputError, NotFoundError
+from .face_recorder import FaceObservationRecorder
 from .state import RuntimeStateStore
 from .ws_hub import WebSocketHub
 
@@ -71,6 +71,7 @@ class VisionService:
         face_index: FaceIndexProtocol,
         engine: VisionEngineProtocol,
         default_settings: VisionSettings | None = None,
+        face_recorder: FaceObservationRecorder | None = None,
     ) -> None:
         self._config_repo = config_repo
         self._person_repo = person_repo
@@ -81,24 +82,72 @@ class VisionService:
         self._ws_hub = ws_hub
         self._face_index = face_index
         self._engine = engine
+        self._face_recorder = face_recorder or FaceObservationRecorder(
+            persons=person_repo,
+            faces=face_repo,
+            media=media,
+            state_store=state_store,
+        )
 
+        self._config_lock = threading.RLock()
+        self._assign_lock = threading.Lock()
         self._settings_lock = threading.RLock()
         self._settings: VisionSettings = default_settings or VisionSettings()
         self._cameras: list[CameraConfig] = []
 
     def initialize(self) -> None:
-        """Load persisted config and enrolled samples, then sync VisionEngine."""
-        saved_settings = self._config_repo.get_settings()
-        if saved_settings is not None:
-            self._settings = _dict_to_settings(saved_settings, base=self._settings)
-        saved_cameras = self._config_repo.get_cameras()
-        self._cameras = [_dict_to_camera(c) for c in saved_cameras]
+        """Load persisted config, hydrate latest faces, load samples, and sync VisionEngine."""
+        with self._config_lock:
+            saved_settings = self._config_repo.get_settings()
+            settings = (
+                _dict_to_settings(saved_settings, base=self._settings)
+                if saved_settings is not None
+                else self._settings
+            )
+            saved_cameras = self._config_repo.get_cameras()
+            cameras = [_dict_to_camera(c) for c in saved_cameras]
 
-        self._sync_index_threshold(self._settings.recognition_threshold)
-        self.reload_face_index()
-        self._state_store.sync_cameras(self._cameras)
-        self._engine.update_settings(self._settings)
-        self._engine.apply_cameras(list(self._cameras))
+            with self._settings_lock:
+                self._settings = settings
+                self._cameras = cameras
+
+            self._sync_index_threshold(settings.recognition_threshold)
+            self.reload_face_index()
+            self._state_store.sync_cameras(cameras)
+            self._hydrate_latest_faces(cameras)
+            self._engine.update_settings(settings)
+            self._engine.apply_cameras(list(cameras))
+
+    def _hydrate_latest_faces(self, cameras: Sequence[CameraConfig]) -> None:
+        """Restore per-camera ``last_face`` and crop JPEG from SQLite on startup."""
+        configured_ids = {cam.id for cam in cameras}
+        if not configured_ids:
+            return
+        latest_by_cam = self._face_repo.get_latest_by_camera()
+        for cam_id, face in latest_by_cam.items():
+            if cam_id not in configured_ids:
+                continue
+            crop_bytes = self._media.read_relative(face.crop_path)
+            if crop_bytes is None:
+                continue
+            known = (
+                face.predicted_person_id is not None
+                and face.predicted_person_name is not None
+            )
+            last_face = {
+                "person_id": face.predicted_person_id if known else None,
+                "person": face.predicted_person_name if known else None,
+                "confidence": round(float(face.confidence), 4),
+                "known": known,
+                "face_id": face.id,
+                "ts": float(face.ts),
+            }
+            self._state_store.set_latest_face(
+                cam_id,
+                crop_jpeg=crop_bytes,
+                last_face=last_face,
+                ts=float(face.ts),
+            )
 
     def get_current_settings(self) -> VisionSettings:
         """Return active VisionSettings (safe to call from worker threads)."""
@@ -152,34 +201,36 @@ class VisionService:
 
         settings_dict = asdict(settings)
         cameras_dicts = [asdict(cam) for cam in cameras]
-        self._config_repo.save_settings(settings_dict)
-        self._config_repo.save_cameras(cameras_dicts)
+        with self._config_lock:
+            self._config_repo.save_settings(settings_dict)
+            self._config_repo.save_cameras(cameras_dicts)
 
-        with self._settings_lock:
-            self._settings = settings
-            self._cameras = list(cameras)
+            with self._settings_lock:
+                self._settings = settings
+                self._cameras = list(cameras)
 
-        self._sync_index_threshold(settings.recognition_threshold)
-        self._state_store.sync_cameras(cameras)
-        self._engine.update_settings(settings)
-        self._engine.apply_cameras(list(cameras))
+            self._sync_index_threshold(settings.recognition_threshold)
+            self._state_store.sync_cameras(cameras)
+            self._engine.update_settings(settings)
+            self._engine.apply_cameras(list(cameras))
 
         return {"settings": settings_dict, "cameras": cameras_dicts}
 
     def patch_camera(self, camera_id: str, *, enabled: bool) -> dict[str, Any]:
         """Enable or disable a camera pipeline and persist the flag."""
-        updated = self._config_repo.set_camera_enabled(camera_id, enabled)
-        if updated is None:
-            raise NotFoundError(f"Camera {camera_id!r} not found.")
+        with self._config_lock:
+            updated = self._config_repo.set_camera_enabled(camera_id, enabled)
+            if updated is None:
+                raise NotFoundError(f"Camera {camera_id!r} not found.")
 
-        with self._settings_lock:
-            self._cameras = [
-                _dict_to_camera(updated) if c.id == camera_id else c for c in self._cameras
-            ]
+            with self._settings_lock:
+                self._cameras = [
+                    _dict_to_camera(updated) if c.id == camera_id else c for c in self._cameras
+                ]
 
-        self._state_store.set_enabled(camera_id, enabled)
-        self._engine.set_enabled(camera_id, enabled)
-        return updated
+            self._state_store.set_enabled(camera_id, enabled)
+            self._engine.set_enabled(camera_id, enabled)
+            return updated
 
     async def get_latest_camera_image(self, camera_id: str, kind: str) -> bytes:
         """Return the latest ``person``, ``face``, or live ``snapshot`` JPEG for a camera."""
@@ -208,50 +259,23 @@ class VisionService:
         pairs = await asyncio.to_thread(self._engine.identify, camera_id, duration_s)
         settings = self.get_current_settings()
 
-        results: list[dict[str, Any]] = []
-        saved_review = False
-        for shot, match in pairs:
-            known = match.person_id is not None
-            person_name: str | None = None
-            if match.person_id is not None:
-                person = self._person_repo.get_person(match.person_id)
-                if person is not None:
-                    person_name = person.name
-                else:
-                    known = False
+        observations = [
+            self._face_recorder.record(shot, match, settings)
+            for shot, match in pairs
+        ]
 
-            face_id: str | None = None
-            needs_review = (not known) or (
-                float(match.score) < settings.recognition_threshold + settings.review_margin
-            )
-            if needs_review:
-                face_id = self._persist_review_face(
-                    shot=shot,
-                    predicted_person_id=match.person_id if known else None,
-                    confidence=float(match.score),
-                )
-                saved_review = True
+        if observations:
+            best = observations[0]
+            self._face_recorder.update_runtime_last_face(best)
+            await self._ws_hub.broadcast(best.to_ws_event())
 
-            self._state_store.set_latest_face(
-                camera_id,
-                crop_jpeg=shot.crop_jpeg,
-                ts=float(shot.ts),
-            )
-            results.append(
-                {
-                    "person_id": match.person_id if known else None,
-                    "person": person_name,
-                    "confidence": round(float(match.score), 4),
-                    "known": known,
-                    "face_id": face_id,
-                    "quality": shot.quality.to_dict(),
-                }
-            )
-
-        if saved_review:
+        if any(obs.face_id is not None for obs in observations):
             await self._ws_hub.broadcast({"type": "faces_changed"})
 
-        return {"camera_id": camera_id, "results": results}
+        return {
+            "camera_id": camera_id,
+            "results": [obs.to_identify_result_dict() for obs in observations],
+        }
 
     async def capture_sample(
         self,
@@ -276,6 +300,7 @@ class VisionService:
             quality=chosen.quality.to_dict(),
         )
         self.reload_face_index()
+        self._clear_engine_cooldown()
         await self._ws_hub.broadcast({"type": "persons_changed"})
         return self._serialize_sample(sample)
 
@@ -331,6 +356,7 @@ class VisionService:
             raise ConflictError(str(exc)) from exc
         if updated is None:
             raise NotFoundError(f"Person {person_id!r} not found.")
+        self._clear_engine_cooldown()
         await self._ws_hub.broadcast({"type": "persons_changed"})
         return self._serialize_person(updated)
 
@@ -342,6 +368,7 @@ class VisionService:
         for rel_path in crop_paths:
             self._media.delete_relative(rel_path)
         self.reload_face_index()
+        self._clear_engine_cooldown()
         await self._ws_hub.broadcast({"type": "persons_changed"})
         return {"status": "ok", "id": person_id}
 
@@ -376,6 +403,7 @@ class VisionService:
             quality=chosen.quality.to_dict(),
         )
         self.reload_face_index()
+        self._clear_engine_cooldown()
         await self._ws_hub.broadcast({"type": "persons_changed"})
         return self._serialize_sample(sample)
 
@@ -386,6 +414,7 @@ class VisionService:
             raise NotFoundError(f"Sample {sample_id!r} not found.")
         self._media.delete_relative(deleted.crop_path)
         self.reload_face_index()
+        self._clear_engine_cooldown()
         await self._ws_hub.broadcast({"type": "persons_changed"})
         return {"status": "ok", "id": sample_id}
 
@@ -415,43 +444,64 @@ class VisionService:
         new_person_name: str | None = None,
     ) -> dict[str, Any]:
         """Promote a review face to an enrolled sample and mark it assigned."""
-        face = self._face_repo.get_face(face_id)
-        if face is None:
-            raise NotFoundError(f"Face {face_id!r} not found.")
+        with self._assign_lock:
+            face = self._face_repo.get_face(face_id)
+            if face is None:
+                raise NotFoundError(f"Face {face_id!r} not found.")
+            if face.status == "assigned":
+                raise ConflictError(f"Face {face_id!r} has already been assigned.")
 
-        target_person: PersonRecord
-        if person_id:
-            target_person = self._require_person(person_id)
-        elif new_person_name and new_person_name.strip():
-            clean_name = new_person_name.strip()
-            existing = self._person_repo.get_person_by_name(clean_name)
-            if existing is not None:
-                target_person = existing
+            target_person: PersonRecord
+            if person_id:
+                target_person = self._require_person(person_id)
+            elif new_person_name and new_person_name.strip():
+                clean_name = new_person_name.strip()
+                existing = self._person_repo.get_person_by_name(clean_name)
+                if existing is not None:
+                    target_person = existing
+                else:
+                    target_person = self._person_repo.create_person(clean_name)
             else:
-                target_person = self._person_repo.create_person(clean_name)
-        else:
-            raise InvalidInputError("Provide either 'person_id' or 'new_person_name'.")
+                raise InvalidInputError("Provide either 'person_id' or 'new_person_name'.")
 
-        crop_bytes = self._media.read_relative(face.crop_path)
-        if crop_bytes is None:
-            raise NotFoundError(f"Stored face crop for {face_id!r} is missing.")
+            crop_bytes = self._media.read_relative(face.crop_path)
+            if crop_bytes is None:
+                raise NotFoundError(f"Stored face crop for {face_id!r} is missing.")
 
-        sample = self._save_sample(
-            person_id=target_person.id,
-            source="review",
-            crop_jpeg=crop_bytes,
-            embedding=face.embedding,
-            quality=face.quality,
-        )
-        updated_face = self._face_repo.update_status(
-            face_id,
-            "assigned",
-            predicted_person_id=target_person.id,
-        )
-        assert updated_face is not None
+            sample = self._save_sample(
+                person_id=target_person.id,
+                source="review",
+                crop_jpeg=crop_bytes,
+                embedding=face.embedding,
+                quality=face.quality,
+            )
+            updated_face = self._face_repo.update_status(
+                face_id,
+                "assigned",
+                predicted_person_id=target_person.id,
+            )
+            if updated_face is None:
+                self._sample_repo.delete_sample(sample.id)
+                self._media.delete_relative(sample.crop_path)
+                raise NotFoundError(f"Face {face_id!r} not found.")
 
-        refreshed_person = self._person_repo.get_person(target_person.id) or target_person
-        self.reload_face_index()
+            refreshed_person = self._person_repo.get_person(target_person.id) or target_person
+            self.reload_face_index()
+            self._clear_engine_cooldown()
+            updated_last_faces = self._state_store.update_last_face_assignment(
+                face_id,
+                person_id=refreshed_person.id,
+                person_name=refreshed_person.name,
+            )
+
+        for cam_id, last_face in updated_last_faces:
+            await self._ws_hub.broadcast(
+                {
+                    "type": "face_recognized",
+                    "camera": cam_id,
+                    **last_face,
+                }
+            )
         await self._ws_hub.broadcast({"type": "persons_changed"})
         await self._ws_hub.broadcast({"type": "faces_changed"})
 
@@ -504,7 +554,7 @@ class VisionService:
         referenced = (
             self._sample_repo.list_referenced_paths() | self._face_repo.list_referenced_paths()
         )
-        orphans_removed = self._media.cleanup_orphans(referenced)
+        orphans_removed = self._media.cleanup_orphans(referenced, now=now)
         return {
             "pruned_files": len(deleted_paths),
             "orphans_removed": orphans_removed,
@@ -547,29 +597,10 @@ class VisionService:
             quality=quality,
         )
 
-    def _persist_review_face(
-        self,
-        *,
-        shot: FaceShot,
-        predicted_person_id: str | None,
-        confidence: float,
-    ) -> str:
-        face_id = uuid.uuid4().hex
-        crop_path = self._media.save_jpeg("face", face_id, shot.crop_jpeg)
-        snapshot_path = self._media.save_jpeg("snapshot", face_id, shot.snapshot_jpeg)
-        self._face_repo.create_face(
-            face_id=face_id,
-            camera_id=shot.camera_id,
-            ts=float(shot.ts),
-            predicted_person_id=predicted_person_id,
-            confidence=confidence,
-            embedding=shot.embedding,
-            crop_path=crop_path,
-            snapshot_path=snapshot_path,
-            quality=shot.quality.to_dict(),
-            status="pending",
-        )
-        return face_id
+    def _clear_engine_cooldown(self) -> None:
+        clear_fn = getattr(self._engine, "clear_cooldown", None)
+        if callable(clear_fn):
+            clear_fn()
 
     def _sync_index_threshold(self, threshold: float) -> None:
         setter = getattr(self._face_index, "set_threshold", None) or getattr(

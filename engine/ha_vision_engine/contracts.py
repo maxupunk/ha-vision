@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 CameraStatus = Literal["starting", "online", "offline", "disabled", "error"]
 
 QualityReason = Literal[
+    "invalid_image",
     "no_face",
     "multiple_faces",
     "blurry",
@@ -132,7 +133,7 @@ class VisionSettings:
     min_sharpness: float = 80.0
     max_motion: float = 0.05
     max_yaw: float = 0.35
-    max_pitch: float = 0.28
+    max_pitch: float = 0.32
     max_roll_deg: float = 20.0
     min_det_score: float = 0.78
     best_shot_window_s: float = 2.0
@@ -202,6 +203,10 @@ class FaceValidationError(ValueError):
         super().__init__(detail)
         self.reason = reason
         self.detail = detail
+
+
+class ModelsNotLoadedError(RuntimeError):
+    """Raised when vision inference is requested while ONNX models are unavailable."""
 
 
 def _bbox_area(bbox: tuple[int, int, int, int]) -> int:
@@ -326,6 +331,8 @@ class VisionEngineProtocol(Protocol):
     def update_settings(self, settings: VisionSettings) -> None: ...
 
     def set_enabled(self, camera_id: str, enabled: bool) -> None: ...
+
+    def clear_cooldown(self, camera_id: str | None = None) -> None: ...
 
     def identify(
         self,

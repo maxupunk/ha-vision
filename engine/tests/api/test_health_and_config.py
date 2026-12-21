@@ -44,7 +44,7 @@ def test_health_endpoint_returns_expected_fields(
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["version"] == "0.1.0"
+    assert body["version"] == "0.3.0"
     assert body["device"] == engine.device
     assert body["models_loaded"] is True
     assert body["cameras_count"] == 0
@@ -187,7 +187,7 @@ def test_put_config_max_pitch_and_tightened_defaults(
 
     # Initial defaults match tightened contracts.py defaults
     initial = client.get("/api/config").json()["settings"]
-    assert initial["max_pitch"] == 0.28
+    assert initial["max_pitch"] == 0.32
     assert initial["max_motion"] == 0.05
     assert initial["min_det_score"] == 0.78
     assert initial["min_sharpness"] == 80.0
@@ -196,7 +196,7 @@ def test_put_config_max_pitch_and_tightened_defaults(
     empty_put = client.put("/api/config", json={"settings": {}, "cameras": []})
     assert empty_put.status_code == 200
     empty_settings = empty_put.json()["settings"]
-    assert empty_settings["max_pitch"] == 0.28
+    assert empty_settings["max_pitch"] == 0.32
     assert empty_settings["max_motion"] == 0.05
     assert empty_settings["min_det_score"] == 0.78
     assert empty_settings["min_sharpness"] == 80.0
@@ -404,4 +404,64 @@ def test_default_create_app_wires_real_vision_engine_gracefully(tmp_path: Path) 
         assert body["models_loaded"] is False
         assert body["cameras_count"] == 0
         assert body["persons_count"] == 0
+
+        # Endpoints requiring loaded ML models must return HTTP 503 (not 500)
+        client.put("/api/config", json={"settings": {}, "cameras": [_sample_camera("lab")]})
+        pid = client.post("/api/persons", json={"name": "Maxuel"}).json()["id"]
+
+        id_resp = client.post("/api/cameras/lab/identify", json={"duration_s": 1.0})
+        assert id_resp.status_code == 503
+
+        cap_resp = client.post(
+            "/api/cameras/lab/capture_sample",
+            json={"person_id": pid, "duration_s": 1.0},
+        )
+        assert cap_resp.status_code == 503
+
+        up_resp = client.post(
+            f"/api/persons/{pid}/samples",
+            files={"file": ("photo.jpg", make_jpeg(), "image/jpeg")},
+        )
+        assert up_resp.status_code == 503
+
+
+def test_startup_hydrates_last_face_and_crop_jpeg_from_sqlite(
+    make_test_app: Callable[..., tuple[FastAPI, FakeVisionEngine, FaceIndex]],
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "hydrate"
+    app1, engine1, _ = make_test_app(data_dir=data_dir)
+    with TestClient(app1) as client1:
+        client1.put(
+            "/api/config",
+            json={
+                "settings": {"recognition_threshold": 0.45, "review_margin": 0.10},
+                "cameras": [_sample_camera("cozinha")],
+            },
+        )
+        pid = client1.post("/api/persons", json={"name": "Luadson"}).json()["id"]
+        older_shot = make_shot(camera_id="cozinha", seed=11, ts=1700000100.0)
+        newest_shot = make_shot(camera_id="cozinha", seed=12, ts=1700000200.0)
+        engine1.events.on_best_face(older_shot, Match(None, 0.2))
+        engine1.events.on_best_face(newest_shot, Match(None, 0.25))
+        faces = client1.get("/api/faces?status=pending").json()["items"]
+        newest_id = faces[0]["id"]
+        client1.post(f"/api/faces/{newest_id}/assign", json={"person_id": pid})
+
+    # Restart app pointing to the same data_dir
+    app2, _, _ = make_test_app(data_dir=data_dir)
+    with TestClient(app2) as client2:
+        with client2.websocket_connect("/api/ws") as ws:
+            snap = ws.receive_json()
+        cam = snap["cameras"]["cozinha"]
+        assert cam["last_face"] is not None
+        assert cam["last_face"]["face_id"] == newest_id
+        assert cam["last_face"]["person_id"] == pid
+        assert cam["last_face"]["person"] == "Luadson"
+        assert cam["last_face"]["known"] is True
+        assert cam["last_face_ts"] == 1700000200.0
+
+        img_resp = client2.get("/api/cameras/cozinha/latest/face.jpg")
+        assert img_resp.status_code == 200
+        assert img_resp.content == newest_shot.crop_jpeg
 

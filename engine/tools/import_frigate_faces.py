@@ -171,11 +171,16 @@ def import_frigate_faces(
                     continue
 
                 filename = f"{img_path.stem}.jpg"
-                upload_resp = http_client.post(
-                    f"/api/persons/{person_id}/samples",
-                    params={"source": "frigate"},
-                    files={"file": (filename, jpeg_bytes, "image/jpeg")},
-                )
+                try:
+                    upload_resp = http_client.post(
+                        f"/api/persons/{person_id}/samples",
+                        params={"source": "frigate"},
+                        files={"file": (filename, jpeg_bytes, "image/jpeg")},
+                    )
+                except httpx.HTTPError:
+                    stats.rejected += 1
+                    stats.reasons["http_error"] += 1
+                    continue
                 if upload_resp.status_code in (200, 201):
                     stats.imported += 1
                 elif upload_resp.status_code == 422:

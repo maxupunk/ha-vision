@@ -121,6 +121,27 @@ class RuntimeStateStore:
             if last_face is not None:
                 state.last_face = dict(last_face)
 
+    def update_last_face_assignment(
+        self,
+        face_id: str,
+        *,
+        person_id: str,
+        person_name: str,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Update cached ``last_face`` on any camera referencing ``face_id`` as now known."""
+        updated: list[tuple[str, dict[str, Any]]] = []
+        with self._lock:
+            for cam_id, state in self._cameras.items():
+                if state.last_face is not None and state.last_face.get("face_id") == face_id:
+                    state.last_face = {
+                        **state.last_face,
+                        "known": True,
+                        "person": person_name,
+                        "person_id": person_id,
+                    }
+                    updated.append((cam_id, dict(state.last_face)))
+        return updated
+
     def get_capture_timestamps(self, camera_id: str) -> tuple[float | None, float | None]:
         """Return ``(last_person_ts, last_face_ts)`` for a camera."""
         with self._lock:

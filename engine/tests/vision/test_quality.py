@@ -30,7 +30,7 @@ def test_vision_settings_defaults_and_face_quality_to_dict_pitch() -> None:
     assert settings.min_sharpness == 80.0
     assert settings.max_motion == 0.05
     assert settings.min_det_score == 0.78
-    assert settings.max_pitch == 0.28
+    assert settings.max_pitch == 0.32
 
     q = FaceQuality(
         sharpness=120.5,
@@ -532,3 +532,42 @@ def test_select_single_face_validation_reasons() -> None:
     with pytest.raises(FaceValidationError) as exc_blur:
         select_single_face([_dummy_shot(passed=False, reasons=("blurry",))])
     assert exc_blur.value.reason == "blurry"
+
+
+def test_compute_pose_3d_is_roll_compensated() -> None:
+    import math
+
+    # Perfectly frontal upright landmarks
+    lm = np.array(
+        [[100.0, 100.0], [150.0, 100.0], [125.0, 122.5], [110.0, 145.0], [140.0, 145.0]],
+        dtype=np.float32,
+    )
+    yaw0, pitch0, roll0 = compute_pose_3d(lm)
+    assert yaw0 == pytest.approx(0.0, abs=1e-5)
+    assert pitch0 == pytest.approx(0.0, abs=1e-5)
+    assert roll0 == pytest.approx(0.0, abs=1e-5)
+
+    # Rotate all 5 landmarks by +15 deg around eyes midpoint (pure in-plane roll)
+    center = np.array([125.0, 100.0], dtype=np.float32)
+    theta = math.radians(15.0)
+    rot = np.array(
+        [[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]],
+        dtype=np.float32,
+    )
+    rolled = (lm - center) @ rot.T + center
+    yaw15, pitch15, roll15 = compute_pose_3d(rolled)
+    assert roll15 == pytest.approx(15.0, abs=1e-3)
+    assert yaw15 == pytest.approx(0.0, abs=1e-4)
+    assert pitch15 == pytest.approx(0.0, abs=1e-4)
+
+    # Also verify negative roll (-15 deg)
+    theta_neg = math.radians(-15.0)
+    rot_neg = np.array(
+        [[math.cos(theta_neg), -math.sin(theta_neg)], [math.sin(theta_neg), math.cos(theta_neg)]],
+        dtype=np.float32,
+    )
+    rolled_neg = (lm - center) @ rot_neg.T + center
+    yaw_neg, pitch_neg, roll_neg = compute_pose_3d(rolled_neg)
+    assert roll_neg == pytest.approx(15.0, abs=1e-3)
+    assert yaw_neg == pytest.approx(0.0, abs=1e-4)
+    assert pitch_neg == pytest.approx(0.0, abs=1e-4)

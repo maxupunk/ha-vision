@@ -187,30 +187,34 @@ def test_engine_analyze_image_static_quality_and_rejection_reasons() -> None:
     blur_img, _, _ = make_sharp_face_image(face_center=(160, 120), face_size=120, blur_ksize=21)
 
     current_detections: list[FaceDetection] = []
+    face_emb = FakeFaceEmbedder(default_embedding=emb)
     engine = VisionEngine(
         settings=VisionSettings(),
         events=RecordingEvents(),
         matcher=FaceIndex(),
         person_detector=FakePersonDetector(),
         face_detector=FakeFaceDetector(lambda frame, thresh: list(current_detections)),
-        face_embedder=FakeFaceEmbedder(default_embedding=emb),
+        face_embedder=face_emb,
         reader_factory=FakeFrameReaderFactory(),
     )
 
     try:
-        # 1. Valid sharp frontal face
+        # 1. Valid sharp frontal face -> runs embed_face once
         current_detections[:] = [FaceDetection(bbox=bbox, score=0.94, landmarks=lm)]
         shots = engine.analyze_image(encode_jpeg(sharp_img))
         assert len(shots) == 1
+        assert face_emb.calls == 1
         chosen = select_single_face(shots)
         assert chosen.quality.passed is True
         assert chosen.quality.motion == 0.0
         assert chosen.embedding.shape == (512,)
 
-        # 2. Blurry photo -> reason == "blurry"
+        # 2. Blurry photo -> reason == "blurry" AND skips heavy ArcFace embed_face!
+        emb_calls_before = face_emb.calls
         shots_blur = engine.analyze_image(encode_jpeg(blur_img))
         assert len(shots_blur) == 1
         assert shots_blur[0].quality.passed is False
+        assert face_emb.calls == emb_calls_before
         with pytest.raises(FaceValidationError) as exc_blur:
             select_single_face(shots_blur)
         assert exc_blur.value.reason == "blurry"
@@ -233,8 +237,10 @@ def test_engine_analyze_image_static_quality_and_rejection_reasons() -> None:
             select_single_face(shots_multi)
         assert exc_multi.value.reason == "multiple_faces"
 
-        # 5. Corrupt image bytes -> empty list -> no_face
-        assert engine.analyze_image(b"not-a-jpeg") == []
+        # 5. Corrupt image bytes -> FaceValidationError("invalid_image")
+        with pytest.raises(FaceValidationError) as exc_invalid:
+            engine.analyze_image(b"not-a-jpeg")
+        assert exc_invalid.value.reason == "invalid_image"
     finally:
         engine.stop()
 
@@ -560,3 +566,205 @@ def test_record_stream_warmup_skips_initial_frames() -> None:
         assert face_det.calls == 3
     finally:
         engine.stop()
+
+
+def test_camera_worker_throttles_4k_scrfd_when_all_tracks_recognized() -> None:
+    emb = make_unit_embedding(42)
+    index = FaceIndex(threshold=0.45)
+    index.rebuild({"maxuel": [emb]})
+
+    sharp_img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    detect_url = "rtsp://10.0.0.10:554/throttle_sub"
+    record_url = "rtsp://10.0.0.10:554/throttle_main"
+
+    face_det = FakeFaceDetector(
+        lambda frame, thresh: [FaceDetection(bbox=bbox, score=0.95, landmarks=lm)]
+    )
+    # 2 warmup frames (<0.5s), 3 frames to recognize (10.6, 10.8, 11.0),
+    # then 6 more 5Hz frames over 1.2s (11.2, 11.4, 11.6, 11.8, 12.0, 12.2):
+    # frames 11.2..11.8 MUST be throttled, 12.0 runs (1.0s elapsed), 12.2 throttled!
+    record_frames = [
+        (sharp_img, 10.0),
+        (sharp_img, 10.2),
+        (sharp_img, 10.6),
+        (sharp_img, 10.8),
+        (sharp_img, 11.0),
+        (sharp_img, 11.2),
+        (sharp_img, 11.4),
+        (sharp_img, 11.6),
+        (sharp_img, 11.8),
+        (sharp_img, 12.0),
+        (sharp_img, 12.2),
+    ]
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            detect_url: [(sharp_img, 10.0), (sharp_img, 10.2)],
+            record_url: record_frames,
+        }
+    )
+    events = RecordingEvents()
+    engine = VisionEngine(
+        settings=VisionSettings(best_shot_window_s=0.3),
+        events=events,
+        matcher=index,
+        person_detector=FakePersonDetector(
+            lambda frame, conf: [PersonDetection(bbox=(10, 10, 200, 220), confidence=0.95)]
+        ),
+        face_detector=face_det,
+        face_embedder=FakeFaceEmbedder(default_embedding=emb),
+        reader_factory=factory,
+    )
+
+    try:
+        engine.apply_cameras(
+            [
+                CameraConfig(
+                    id="lab_throttle",
+                    name="Lab Throttle",
+                    detect_url=detect_url,
+                    record_url=record_url,
+                    min_frames_on=2,
+                )
+            ]
+        )
+        assert _wait_until(lambda: len(events.best_faces) >= 1, timeout_s=3.0)
+        # Wait until all record frames have been consumed
+        rec_reader = factory.readers_by_url[record_url][0]
+        assert _wait_until(lambda: rec_reader._queue.empty(), timeout_s=2.0)
+        time.sleep(0.05)
+        # 3 initial post-warmup frames + 1 throttled 1Hz tick at 12.0s = 4 calls (not 9!)
+        assert face_det.calls == 4
+
+        # When person_count increases (2nd person enters), full 5Hz resumes immediately!
+        detect_reader = factory.readers_by_url[detect_url][0]
+        person_count_box = [2]
+        engine._workers["lab_throttle"]._inference.detect_persons = (
+            lambda frame, conf: [
+                PersonDetection(bbox=(10, 10, 200, 220), confidence=0.95)
+                for _ in range(person_count_box[0])
+            ]
+        )
+        detect_reader.push(sharp_img, ts=12.3)
+        assert _wait_until(lambda: detect_reader._queue.empty(), timeout_s=2.0)
+        time.sleep(0.05)
+        # Push a record frame only 0.4s after 12.0 (would be throttled, except count increased!)
+        rec_reader.push(sharp_img, ts=12.4)
+        assert _wait_until(lambda: rec_reader._queue.empty(), timeout_s=2.0)
+        time.sleep(0.05)
+        assert face_det.calls == 5
+    finally:
+        engine.stop()
+
+
+def test_camera_worker_resets_occupancy_and_stops_record_reader_on_offline() -> None:
+    sharp_img, _, _ = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    detect_url = "rtsp://10.0.0.10:554/offline_sub"
+    record_url = "rtsp://10.0.0.10:554/offline_main"
+
+    factory = FakeFrameReaderFactory(
+        frames_by_url={
+            detect_url: [(sharp_img, 1.0), (sharp_img, 1.2)],
+            record_url: [],
+        }
+    )
+    events = RecordingEvents()
+    engine = VisionEngine(
+        settings=VisionSettings(),
+        events=events,
+        matcher=FaceIndex(),
+        person_detector=FakePersonDetector(
+            lambda frame, conf: [PersonDetection(bbox=(10, 10, 200, 220), confidence=0.9)]
+        ),
+        face_detector=FakeFaceDetector(),
+        face_embedder=FakeFaceEmbedder(),
+        reader_factory=factory,
+    )
+
+    try:
+        engine.apply_cameras(
+            [
+                CameraConfig(
+                    id="cam_off",
+                    name="Cam Offline",
+                    detect_url=detect_url,
+                    record_url=record_url,
+                    min_frames_on=2,
+                )
+            ]
+        )
+        assert _wait_until(
+            lambda: len(factory.readers_by_url.get(record_url, [])) == 1,
+            timeout_s=2.0,
+        )
+        worker = engine._workers["cam_off"]
+        assert worker._occupancy.occupied is True
+        rec_reader = factory.readers_by_url[record_url][0]
+        assert rec_reader.stopped_count == 0
+
+        # Simulate detect reader going offline
+        detect_reader = factory.readers_by_url[detect_url][0]
+        detect_reader.emit_status("offline", "connection reset")
+
+        assert worker._occupancy.occupied is False
+        assert rec_reader.stopped_count == 1
+        assert worker._record_reader is None
+    finally:
+        engine.stop()
+
+
+def test_encode_snapshot_jpeg_downscales_4k_to_1280px() -> None:
+    import numpy as np
+
+    from ha_vision_engine.vision.geometry import encode_snapshot_jpeg
+
+    frame_4k = np.full((2160, 3840, 3), 120, dtype=np.uint8)
+    jpeg = encode_snapshot_jpeg(frame_4k, quality=85)
+    decoded = decode_jpeg(jpeg)
+    assert decoded is not None
+    assert decoded.shape[:2] == (720, 1280)
+
+    # Smaller frames are preserved without upscaling
+    frame_hd = np.full((480, 640, 3), 80, dtype=np.uint8)
+    decoded_hd = decode_jpeg(encode_snapshot_jpeg(frame_hd, quality=85))
+    assert decoded_hd is not None
+    assert decoded_hd.shape[:2] == (480, 640)
+
+
+def test_openvino_model_reports_actual_execution_devices(tmp_path) -> None:
+    from ha_vision_engine.vision.backends.openvino_runtime import OpenVINOModel
+
+    dummy_onnx = tmp_path / "dummy.onnx"
+    dummy_onnx.write_bytes(b"fake-onnx")
+
+    class FakeCompiled:
+        outputs = [object()]
+
+        def __init__(self, exec_devices) -> None:
+            self._exec_devices = exec_devices
+
+        def get_property(self, name: str):
+            if name == "EXECUTION_DEVICES":
+                return self._exec_devices
+            raise KeyError(name)
+
+        def create_infer_request(self):
+            return object()
+
+    class FakeCore:
+        def __init__(self, exec_devices) -> None:
+            self._exec_devices = exec_devices
+
+        def read_model(self, path: str):
+            return object()
+
+        def compile_model(self, model, device: str):
+            return FakeCompiled(self._exec_devices)
+
+    m_gpu = OpenVINOModel(dummy_onnx, device="AUTO", core=FakeCore(["GPU.0"]))
+    assert m_gpu.resolved_device == "GPU.0"
+
+    m_cpu = OpenVINOModel(dummy_onnx, device="AUTO", core=FakeCore(["CPU"]))
+    assert m_cpu.resolved_device == "CPU"
+
+    m_multi = OpenVINOModel(dummy_onnx, device="AUTO", core=FakeCore(["GPU.0", "CPU"]))
+    assert m_multi.resolved_device == "GPU.0,CPU"

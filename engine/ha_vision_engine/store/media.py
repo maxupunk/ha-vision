@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 ImageKind = Literal["face", "sample", "snapshot"]
 VALID_IMAGE_KINDS: frozenset[str] = frozenset({"face", "sample", "snapshot"})
+DEFAULT_ORPHAN_GRACE_PERIOD_S = 60.0
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -76,23 +78,46 @@ class MediaStore:
             logger.warning("Failed to delete image file %s", rel_path, exc_info=True)
             return False
 
-    def cleanup_orphans(self, referenced_paths: set[str]) -> int:
-        """Remove any stored ``.jpg`` files not present in ``referenced_paths``."""
+    def cleanup_orphans(
+        self,
+        referenced_paths: set[str],
+        *,
+        grace_period_s: float = DEFAULT_ORPHAN_GRACE_PERIOD_S,
+        now: float | None = None,
+    ) -> int:
+        """Remove unreferenced ``.jpg`` files and stale ``.jpg.tmp`` files older than grace."""
+        current_ts = time.time() if now is None else float(now)
+        grace = max(0.0, float(grace_period_s))
         removed = 0
         for kind in VALID_IMAGE_KINDS:
             kind_dir = self._images_root / kind
             if not kind_dir.is_dir():
                 continue
             for file_path in kind_dir.iterdir():
-                if not file_path.is_file() or file_path.suffix != ".jpg":
+                if not file_path.is_file():
                     continue
-                rel = f"{kind}/{file_path.name}"
-                if rel not in referenced_paths:
-                    try:
-                        file_path.unlink(missing_ok=True)
-                        removed += 1
-                    except OSError:
-                        logger.warning("Failed to remove orphan file %s", rel, exc_info=True)
+                name = file_path.name
+                is_tmp = name.endswith(".jpg.tmp")
+                is_jpg = file_path.suffix == ".jpg"
+                if not is_jpg and not is_tmp:
+                    continue
+                rel = f"{kind}/{name}"
+                if is_jpg and rel in referenced_paths:
+                    continue
+                try:
+                    mtime = file_path.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    logger.warning("Failed to stat file %s during cleanup", rel, exc_info=True)
+                    continue
+                if grace > 0.0 and (current_ts - mtime) < grace:
+                    continue
+                try:
+                    file_path.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    logger.warning("Failed to remove orphan file %s", rel, exc_info=True)
         return removed
 
     def _resolve_relative(self, rel_path: str) -> Path | None:

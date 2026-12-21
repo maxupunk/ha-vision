@@ -3,7 +3,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Prepare ONNX models (YOLO11n + InsightFace buffalo_l)
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim AS models-builder
+FROM python:3.12-slim-bookworm AS models-builder
 
 ARG INSIGHTFACE_PACK=buffalo_l
 
@@ -28,7 +28,7 @@ RUN mkdir -p /app/models && \
 # -----------------------------------------------------------------------------
 # Stage 2: Build Python runtime environment with uv
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim AS deps-builder
+FROM python:3.12-slim-bookworm AS deps-builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
 
@@ -46,7 +46,7 @@ RUN uv venv "${VIRTUAL_ENV}" --python 3.12 && \
 # -----------------------------------------------------------------------------
 # Stage 3: Minimal runtime image with FFmpeg + Intel VAAPI/OpenVINO GPU libs
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim-bookworm AS runtime
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
@@ -67,8 +67,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libva-drm2 \
     vainfo \
     ocl-icd-libopencl1 \
-    && (apt-get install -y --no-install-recommends intel-media-va-driver || true) \
-    && (apt-get install -y --no-install-recommends intel-opencl-icd || true) \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        apt-get install -y --no-install-recommends \
+            intel-media-va-driver \
+            intel-opencl-icd \
+        && ls -la /etc/OpenCL/vendors \
+        && test -f /etc/OpenCL/vendors/intel.icd; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

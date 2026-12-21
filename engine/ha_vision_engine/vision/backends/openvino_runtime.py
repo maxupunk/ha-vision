@@ -64,6 +64,22 @@ def resolve_model_paths(models_dir: str | Path | None = None) -> ModelPaths:
     )
 
 
+def _resolve_execution_device(compiled: Any, *, fallback: str) -> str:
+    """Query actual OpenVINO ``EXECUTION_DEVICES`` from a compiled model."""
+    try:
+        devices = compiled.get_property("EXECUTION_DEVICES")
+    except Exception:
+        return fallback
+    if isinstance(devices, str):
+        cleaned = devices.strip()
+        return cleaned or fallback
+    if isinstance(devices, (list, tuple)):
+        parts = [str(d).strip() for d in devices if str(d).strip()]
+        if parts:
+            return ",".join(parts)
+    return fallback
+
+
 class OpenVINOModel:
     """Compiles and executes an ONNX model via OpenVINO Runtime with CPU fallback."""
 
@@ -96,7 +112,7 @@ class OpenVINOModel:
                 )
 
         requested_device = (device or "AUTO").strip() or "AUTO"
-        resolved_device = requested_device
+        fallback_device = requested_device
         try:
             compiled = self._core.compile_model(model, requested_device)
         except Exception as exc:
@@ -108,17 +124,19 @@ class OpenVINOModel:
                 requested_device,
                 exc,
             )
-            resolved_device = "CPU"
+            fallback_device = "CPU"
             compiled = self._core.compile_model(model, "CPU")
 
+        resolved_device = _resolve_execution_device(compiled, fallback=fallback_device)
         self._compiled = compiled
         self._infer_request = compiled.create_infer_request()
         self._resolved_device = resolved_device
         self._num_outputs = len(compiled.outputs)
         logger.info(
-            "Loaded ONNX model %s on OpenVINO device %s",
+            "Loaded ONNX model %s on OpenVINO device %s (requested=%s)",
             model_path.name,
             resolved_device,
+            requested_device,
         )
 
     @property
