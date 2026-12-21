@@ -1,0 +1,22 @@
+name: ha-vision
+
+services:
+  ha-vision-engine:
+    image: ha-vision-engine:latest
+    container_name: ha-vision-engine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "937"  # GID do grupo videodriver (/dev/dri/renderD128) no Synology NAS
+    env_file:
+      - .env
+    environment:
+      - HA_VISION_HWACCEL=vaapi
+      - HA_VISION_DEVICE=AUTO
+      - HA_VISION_DATA_DIR=/data
+      - HA_VISION_MODELS_DIR=/app/models
+    volumes:
+      - ./data:/data
