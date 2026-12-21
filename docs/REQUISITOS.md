@@ -150,14 +150,14 @@ O Home Assistant Container atual roda **Python 3.14.10** (e atualiza com frequê
 
 ---
 
-## 6. Decisões em Aberto (para validar antes de começar o código)
+## 6. Decisões Arquiteturais Finalizadas
 
-1. **Arquitetura:** Confirmar o modelo **2 peças (Container `ha-vision-engine` sem UI + Custom Component com Painel no HA)**?
-2. **Aceleração / Hardware:** Confirmar uso da **iGPU Intel UHD 630 (`/dev/dri`) com OpenVINO** como alvo principal (com fallback automático para CPU)?
-3. **Estratégia de Streams:** Usar o **substream** para movimento/detecção de pessoa e o **stream principal** para recorte facial (ou ler só um stream por câmera inicialmente para simplificar o MVP)?
-4. **Câmeras no escopo inicial:** Começar com as **5 câmeras RTSP do NVR** (`recepcao_assistencia`, `fachada_assistencia`, `laboratorio`, `cozinha`, `sala_de_janta`) e deixar as 2 campainhas como suporte opcional via entidade `camera.*`?
-5. **Compatibilidade de nomes de entidades:** Quer manter compatibilidade fácil com a automação atual (ex.: `binary_sensor.laboratorio_person_occupancy`) ou prefere um prefixo próprio (ex.: `ha_vision_...`)?
-6. **Nome do projeto / domínio da integração:** Alguma preferência? Sugestões: `ha_vision`, `face_presence`, `simple_vision`, `local_vision`.
+1. **Arquitetura:** ✅ Confirmado o modelo em **2 peças** — container leve `ha-vision-engine` (Python 3.12, sem UI, REST + WebSocket na rede interna) + Custom Component `custom_components/ha_vision` com painel lateral nativo no Home Assistant.
+2. **Aceleração / Hardware:** ✅ Confirmado uso da **iGPU Intel UHD 630 (`/dev/dri`) com OpenVINO** (`device: AUTO`, com fallback automático para CPU) e decodificação RTSP opcional via FFmpeg VAAPI (`hwaccel: vaapi|none`).
+3. **Estratégia de Streams:** ✅ Confirmado **dual-stream sob demanda** — substream (`detect_url`) para pré-filtro de movimento e detecção contínua de pessoas (YOLO11n), acionando o stream principal (`record_url`) apenas quando há presença detectada (ou sob demanda no `identify`) para reconhecimento facial (SCRFD + ArcFace `buffalo_l`). Se `record_url` não for informado, opera em single-stream normalmente.
+4. **Câmeras no escopo inicial:** ✅ Suporte simultâneo a **câmeras RTSP do NVR** (incluindo as 5 câmeras principais) e a **entidades `camera.*` do Home Assistant** (como as campainhas) via Config Subentries.
+5. **Compatibilidade de nomes de entidades:** ✅ Confirmado `has_entity_name = True` com `translation_key`, mantendo nomes limpos e compatíveis com automações existentes (ex.: `binary_sensor.laboratorio_person_occupancy`, `sensor.laboratorio_person_count`, `sensor.laboratorio_last_recognized_face`, `sensor.maxuel_last_camera`).
+6. **Nome do projeto / domínio da integração:** ✅ Finalizado como **HA Vision** (domínio `ha_vision`).
 
 ---
 

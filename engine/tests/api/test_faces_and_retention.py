@@ -1,0 +1,219 @@
+"""Tests for face review queue, assignment/promotion, path traversal, and retention pruning."""
+
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from ha_vision_engine.contracts import Match
+from ha_vision_engine.vision.recognition.index import FaceIndex
+from tests.conftest import FakeVisionEngine, make_embedding, make_jpeg, make_shot
+
+
+def test_review_queue_rule_assign_existing_and_new_person(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, index, app = api_env
+    client.put(
+        "/api/config",
+        json={
+            "settings": {"recognition_threshold": 0.45, "review_margin": 0.10},
+            "cameras": [
+                {
+                    "id": "cozinha",
+                    "name": "Cozinha",
+                    "detect_url": "rtsp://10.0.0.10:554/ch6_sub",
+                }
+            ],
+        },
+    )
+    existing_pid = client.post("/api/persons", json={"name": "Maxuel"}).json()["id"]
+
+    # 1. High-confidence known face (>= 0.55) -> NOT queued
+    engine.events.on_best_face(
+        make_shot(camera_id="cozinha", seed=50, ts=1000.0),
+        Match(person_id=existing_pid, score=0.80),
+    )
+    assert client.get("/api/faces?status=pending").json()["total"] == 0
+
+    # 2. Low-confidence known face (0.45 <= 0.50 < 0.55) -> queued with predicted_person
+    engine.events.on_best_face(
+        make_shot(camera_id="cozinha", seed=51, ts=1001.0),
+        Match(person_id=existing_pid, score=0.50),
+    )
+    # 3. Unknown face -> queued with predicted_person=None
+    engine.events.on_best_face(
+        make_shot(camera_id="cozinha", seed=52, ts=1002.0),
+        Match(person_id=None, score=0.25),
+    )
+
+    page = client.get("/api/faces?status=pending&limit=1&offset=0").json()
+    assert page["total"] == 2
+    assert len(page["items"]) == 1
+    newest = page["items"][0]
+    assert newest["predicted_person"] is None
+    assert newest["image_url"].startswith("/api/images/face/")
+    assert newest["snapshot_url"].startswith("/api/images/snapshot/")
+
+    # Serve both face crop and full snapshot
+    assert client.get(newest["image_url"]).status_code == 200
+    assert client.get(newest["snapshot_url"]).status_code == 200
+
+    # Assign unknown face to a brand-new person
+    assign_new = client.post(
+        f"/api/faces/{newest['id']}/assign",
+        json={"new_person_name": "Luadson"},
+    )
+    assert assign_new.status_code == 200
+    assigned_body = assign_new.json()
+    luadson_id = assigned_body["person"]["id"]
+    assert assigned_body["person"]["name"] == "Luadson"
+    assert assigned_body["face"]["status"] == "assigned"
+    assert assigned_body["sample"]["source"] == "review"
+    # Instant FaceIndex reload matches Luadson now
+    assert index.match(make_embedding(52)).person_id == luadson_id
+
+    # Deleting the review face afterward must NOT remove the promoted sample image!
+    sample_url = assigned_body["sample"]["image_url"]
+    assert client.delete(f"/api/faces/{newest['id']}").status_code == 200
+    assert client.get(newest["image_url"]).status_code == 404
+    assert client.get(sample_url).status_code == 200
+
+    # Assign the low-confidence face to existing person
+    remaining = client.get("/api/faces?status=pending").json()["items"]
+    assert len(remaining) == 1
+    low_conf = remaining[0]
+    assert low_conf["predicted_person_id"] == existing_pid
+    assert low_conf["predicted_person"] == "Maxuel"
+
+    assign_existing = client.post(
+        f"/api/faces/{low_conf['id']}/assign",
+        json={"person_id": existing_pid},
+    )
+    assert assign_existing.status_code == 200
+    assert index.match(make_embedding(51)).person_id == existing_pid
+    assert client.get("/api/faces?status=pending").json()["total"] == 0
+    assert client.get("/api/faces?status=assigned").json()["total"] == 1
+
+    # Verify person delete also removes all sample files
+    del_resp = client.delete(f"/api/persons/{luadson_id}")
+    assert del_resp.status_code == 200
+    assert client.get(sample_url).status_code == 404
+    assert app.state.face_index.match(make_embedding(52)).person_id is None
+
+
+def test_discard_face_and_path_traversal_protection(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    engine.events.on_best_face(
+        make_shot(camera_id="laboratorio", seed=60, ts=2000.0),
+        Match(person_id=None, score=0.1),
+    )
+    face_id = client.get("/api/faces?status=pending").json()["items"][0]["id"]
+
+    disc = client.post(f"/api/faces/{face_id}/discard")
+    assert disc.status_code == 200
+    assert disc.json()["status"] == "discarded"
+    assert client.get("/api/faces?status=pending").json()["total"] == 0
+    assert client.get("/api/faces?status=discarded").json()["total"] == 1
+
+    # Path traversal and invalid kind attempts must fail safely (400/404)
+    for bad_path in [
+        "/api/images/face/..%2F..%2Fetc%2Fpasswd.jpg",
+        "/api/images/face/../../ha_vision.db.jpg",
+        "/api/images/face/bad;id.jpg",
+        "/api/images/unknownkind/abc123.jpg",
+    ]:
+        resp = client.get(bad_path)
+        assert resp.status_code in (400, 404)
+
+
+def test_retention_prunes_expired_overflow_and_orphans_without_touching_samples(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, app = api_env
+    client.put(
+        "/api/config",
+        json={
+            "settings": {"retention_days": 3, "max_review_faces": 2},
+            "cameras": [],
+        },
+    )
+
+    # Create a person + sample that must NEVER be removed by retention
+    pid = client.post("/api/persons", json={"name": "Maxuel"}).json()["id"]
+    engine.analyze_handler = lambda _: [make_shot(seed=70)]
+    sample = client.post(
+        f"/api/persons/{pid}/samples",
+        files={"file": ("s.jpg", make_jpeg(), "image/jpeg")},
+    ).json()
+
+    now = 1_700_000_000.0
+    # 1 expired face (5 days old)
+    engine.events.on_best_face(
+        make_shot(camera_id="lab", seed=71, ts=now - 5 * 86400),
+        Match(None, 0.1),
+    )
+    # 3 recent faces (max_review_faces=2 -> oldest of these 3 should be pruned too)
+    for idx in range(3):
+        engine.events.on_best_face(
+            make_shot(camera_id="lab", seed=72 + idx, ts=now - (3 - idx) * 60),
+            Match(None, 0.1),
+        )
+
+    # Drop an orphan JPEG file on disk
+    orphan_path = app.state.media.root / "face" / "orphan_file.jpg"
+    orphan_path.write_bytes(make_jpeg())
+
+    stats = app.state.service.run_retention_once(now=now)
+    assert stats["pruned_files"] == 4  # 2 pruned faces * (crop + snapshot)
+    assert stats["orphans_removed"] == 1
+    assert not orphan_path.exists()
+
+    # Only the 2 newest review faces remain
+    faces_page = client.get("/api/faces?status=all").json()
+    assert faces_page["total"] == 2
+
+    # Enrolled sample image is still intact
+    assert client.get(sample["image_url"]).status_code == 200
+
+
+def test_assign_and_sample_edge_cases(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    engine.events.on_best_face(
+        make_shot(camera_id="lab", seed=80, ts=3000.0),
+        Match(None, 0.1),
+    )
+    face_id = client.get("/api/faces?status=pending").json()["items"][0]["id"]
+
+    # Missing both person_id and new_person_name -> 422
+    assert client.post(f"/api/faces/{face_id}/assign", json={}).status_code == 422
+    # Unknown face -> 404
+    assert (
+        client.post("/api/faces/missing/assign", json={"new_person_name": "Ana"}).status_code == 404
+    )
+    # Unknown person_id -> 404
+    assert (
+        client.post(f"/api/faces/{face_id}/assign", json={"person_id": "nope"}).status_code == 404
+    )
+
+    # Empty sample upload -> 422; unknown person -> 404
+    pid = client.post("/api/persons", json={"name": "Ana"}).json()["id"]
+    assert (
+        client.post(
+            f"/api/persons/{pid}/samples",
+            files={"file": ("empty.jpg", b"", "image/jpeg")},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/persons/does-not-exist/samples",
+            files={"file": ("a.jpg", make_jpeg(), "image/jpeg")},
+        ).status_code
+        == 404
+    )
+

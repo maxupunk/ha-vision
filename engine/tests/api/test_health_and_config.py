@@ -1,0 +1,207 @@
+"""Tests for health, configuration persistence, camera toggle, latest images, and redaction."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from ha_vision_engine.contracts import Match
+from ha_vision_engine.services.redaction import CredentialRedactionFilter, redact_text
+from ha_vision_engine.vision.recognition.index import FaceIndex
+from tests.conftest import FakeVisionEngine, make_jpeg, make_shot
+
+
+def _sample_camera(cam_id: str = "laboratorio", enabled: bool = True) -> dict[str, Any]:
+    return {
+        "id": cam_id,
+        "name": "Laboratório",
+        "detect_url": "rtsp://admin:supersecret@10.0.0.10:554/cam/realmonitor?channel=4&subtype=1",
+        "record_url": "rtsp://admin:supersecret@10.0.0.10:554/cam/realmonitor?channel=4&subtype=0",
+        "fps": 3.0,
+        "face_fps": 5.0,
+        "enabled": enabled,
+        "person_confidence": 0.55,
+        "min_frames_on": 2,
+        "off_delay_s": 12.0,
+        "motion_threshold": 0.02,
+        "heartbeat_s": 5.0,
+    }
+
+
+def test_health_endpoint_returns_expected_fields(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["version"] == "0.1.0"
+    assert body["device"] == engine.device
+    assert body["models_loaded"] is True
+    assert body["cameras_count"] == 0
+    assert body["persons_count"] == 0
+
+
+def test_put_config_persists_across_restart_and_syncs_engine(
+    make_test_app: Callable[..., tuple[FastAPI, FakeVisionEngine, FaceIndex]],
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "persisted"
+    app1, engine1, index1 = make_test_app(data_dir=data_dir)
+    payload = {
+        "settings": {
+            "recognition_threshold": 0.52,
+            "review_margin": 0.12,
+            "min_face_size": 90,
+            "min_sharpness": 75.0,
+            "retention_days": 5,
+            "max_review_faces": 250,
+            "device": "GPU",
+            "hwaccel": "vaapi",
+        },
+        "cameras": [_sample_camera("laboratorio"), _sample_camera("cozinha", enabled=False)],
+    }
+
+    with TestClient(app1) as client1:
+        put_resp = client1.put("/api/config", json=payload)
+        assert put_resp.status_code == 200
+        saved = put_resp.json()
+        assert saved["settings"]["recognition_threshold"] == 0.52
+        assert saved["settings"]["hwaccel"] == "vaapi"
+        assert len(saved["cameras"]) == 2
+        assert len(engine1.cameras) == 2
+        assert engine1.settings.recognition_threshold == 0.52
+        assert index1.threshold == 0.52
+
+        health = client1.get("/api/health").json()
+        assert health["cameras_count"] == 2
+
+    assert engine1.stopped is True
+
+    # Restart app pointing to the same SQLite directory and verify full persistence
+    app2, engine2, index2 = make_test_app(data_dir=data_dir)
+    with TestClient(app2) as client2:
+        get_resp = client2.get("/api/config")
+        assert get_resp.status_code == 200
+        loaded = get_resp.json()
+        assert loaded["settings"]["recognition_threshold"] == 0.52
+        assert loaded["settings"]["retention_days"] == 5
+        assert [c["id"] for c in loaded["cameras"]] == ["laboratorio", "cozinha"]
+        assert [c.id for c in engine2.cameras] == ["laboratorio", "cozinha"]
+        assert index2.threshold == 0.52
+
+
+def test_put_config_rejects_duplicate_camera_ids(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, _, _, _ = api_env
+    resp = client.put(
+        "/api/config",
+        json={
+            "settings": {},
+            "cameras": [_sample_camera("dup"), _sample_camera("dup")],
+        },
+    )
+    assert resp.status_code == 422
+
+
+def test_patch_camera_toggles_enabled_and_persists(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    client.put("/api/config", json={"settings": {}, "cameras": [_sample_camera("laboratorio")]})
+
+    resp = client.patch("/api/cameras/laboratorio", json={"enabled": False})
+    assert resp.status_code == 200
+    assert resp.json()["enabled"] is False
+    assert engine.enabled_calls[-1] == ("laboratorio", False)
+
+    cfg = client.get("/api/config").json()
+    assert cfg["cameras"][0]["enabled"] is False
+
+    missing = client.patch("/api/cameras/inexistente", json={"enabled": True})
+    assert missing.status_code == 404
+
+
+def test_latest_camera_images_404_then_jpeg(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    client.put("/api/config", json={"settings": {}, "cameras": [_sample_camera("laboratorio")]})
+
+    assert client.get("/api/cameras/laboratorio/latest/person.jpg").status_code == 404
+    assert client.get("/api/cameras/laboratorio/latest/face.jpg").status_code == 404
+
+    person_jpg = make_jpeg(200, 150, (10, 200, 10))
+    engine.events.on_person_detected("laboratorio", 1, person_jpg, 1700000000.0)
+
+    shot = make_shot(camera_id="laboratorio", seed=7)
+    engine.events.on_best_face(shot, Match(person_id=None, score=0.2))
+
+    p_resp = client.get("/api/cameras/laboratorio/latest/person.jpg")
+    assert p_resp.status_code == 200
+    assert p_resp.headers["content-type"] == "image/jpeg"
+    assert p_resp.content == person_jpg
+
+    f_resp = client.get("/api/cameras/laboratorio/latest/face.jpg")
+    assert f_resp.status_code == 200
+    assert f_resp.headers["content-type"] == "image/jpeg"
+    assert f_resp.content == shot.crop_jpeg
+
+
+def test_rtsp_credential_redaction_in_status_and_logs(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    _, engine, _, app = api_env
+    raw_err = "ffmpeg failed connecting to rtsp://admin:topsecret99@10.0.0.10:554/stream1"
+    engine.events.on_camera_status("laboratorio", "error", raw_err)
+
+    snapshot = app.state.state_store.build_snapshot_message()
+    cam_err = snapshot["cameras"]["laboratorio"]["error"]
+    assert cam_err is not None
+    assert "topsecret99" not in cam_err
+    assert "admin" not in cam_err
+    assert "***:***@10.0.0.10:554" in cam_err
+
+    # Also test logging filter
+    assert "secret" not in (redact_text("connect rtsp://u:secret@host:554/a") or "")
+    filt = CredentialRedactionFilter()
+    record = logging.LogRecord(
+        name="test",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="Failed stream %s",
+        args=("rtsp://user:mypass@10.0.0.10:554/ch1",),
+        exc_info=None,
+    )
+    assert filt.filter(record) is True
+    rendered = record.getMessage()
+    assert "mypass" not in rendered
+    assert "***:***@10.0.0.10:554" in rendered
+
+
+def test_default_create_app_wires_real_vision_engine_gracefully(tmp_path: Path) -> None:
+    """Verify default factory wires real VisionEngine + FaceIndex even without ONNX files."""
+    from ha_vision_engine.main import create_app
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        models_dir=tmp_path / "empty_models",
+        retention_interval_s=0.0,
+    )
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["status"] == "ok"
+        assert body["models_loaded"] is False
+        assert body["cameras_count"] == 0
+        assert body["persons_count"] == 0
+

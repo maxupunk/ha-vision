@@ -1,0 +1,35 @@
+services:
+  ha-vision-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ha-vision-engine:latest
+    container_name: ha-vision-engine
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      # Segredo opcional compartilhado com a integração custom_components/ha_vision
+      HA_VISION_API_KEY: "${HA_VISION_API_KEY:-troque-esta-chave-secreta}"
+      # AUTO usa a iGPU Intel UHD 630 via OpenVINO com fallback automático para CPU
+      HA_VISION_DEVICE: "${HA_VISION_DEVICE:-AUTO}"
+      # Use "vaapi" para decodificação RTSP por hardware na iGPU Intel ou "none" para CPU
+      HA_VISION_HWACCEL: "${HA_VISION_HWACCEL:-vaapi}"
+      HA_VISION_DATA_DIR: "/data"
+      HA_VISION_MODELS_DIR: "/app/models"
+    volumes:
+      - ./data:/data
+    devices:
+      # Passagem da iGPU Intel UHD 630 (/dev/dri/renderD128) para OpenVINO + VAAPI
+      - /dev/dri:/dev/dri
+    # Caso o host exija permissão do grupo render/video para /dev/dri/renderD128,
+    # descubra o GID com `stat -c '%g' /dev/dri/renderD128` e descomente abaixo:
+    # group_add:
+    #   - "109"
+    #   - "44"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

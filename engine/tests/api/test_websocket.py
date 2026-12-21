@@ -1,0 +1,99 @@
+"""Tests for WebSocket /api/ws initial snapshot and thread-marshaled live events."""
+
+from __future__ import annotations
+
+import threading
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from ha_vision_engine.contracts import Match
+from ha_vision_engine.vision.recognition.index import FaceIndex
+from tests.conftest import FakeVisionEngine, make_jpeg, make_shot
+
+
+def test_websocket_snapshot_and_worker_thread_events(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    client.put(
+        "/api/config",
+        json={
+            "settings": {"recognition_threshold": 0.45, "review_margin": 0.10},
+            "cameras": [
+                {
+                    "id": "laboratorio",
+                    "name": "Laboratório",
+                    "detect_url": "rtsp://10.0.0.10:554/ch4_sub",
+                }
+            ],
+        },
+    )
+    person_id = client.post("/api/persons", json={"name": "Maxuel"}).json()["id"]
+
+    with client.websocket_connect("/api/ws") as ws:
+        # 1. Immediate snapshot on connect
+        snapshot = ws.receive_json()
+        assert snapshot["type"] == "snapshot"
+        assert "laboratorio" in snapshot["cameras"]
+        cam_state = snapshot["cameras"]["laboratorio"]
+        assert cam_state["occupancy"] is False
+        assert cam_state["person_count"] == 0
+        assert cam_state["last_face"] is None
+
+        # 2. Emit events from a separate worker thread (just like real CameraWorker)
+        def _worker() -> None:
+            engine.events.on_camera_status("laboratorio", "online", None)
+            engine.events.on_state("laboratorio", True, 1, 1700000010.0)
+            engine.events.on_person_detected("laboratorio", 1, make_jpeg(), 1700000010.5)
+            engine.events.on_best_face(
+                make_shot(camera_id="laboratorio", seed=88, ts=1700000011.0),
+                Match(person_id=person_id, score=0.50),  # low conf -> triggers faces_changed too
+            )
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=5.0)
+
+        received = [ws.receive_json() for _ in range(5)]
+        types = [m["type"] for m in received]
+        assert types == [
+            "camera_status",
+            "state",
+            "person_detected",
+            "face_recognized",
+            "faces_changed",
+        ]
+
+        assert received[0] == {
+            "type": "camera_status",
+            "camera": "laboratorio",
+            "status": "online",
+            "error": None,
+        }
+        assert received[1]["occupancy"] is True
+        assert received[1]["person_count"] == 1
+        assert received[2]["count"] == 1
+
+        face_evt = received[3]
+        assert face_evt["camera"] == "laboratorio"
+        assert face_evt["person_id"] == person_id
+        assert face_evt["person"] == "Maxuel"
+        assert face_evt["known"] is True
+        assert face_evt["face_id"] is not None
+
+        # 3. REST mutation broadcasts persons_changed
+        client.post("/api/persons", json={"name": "Debora"})
+        persons_evt = ws.receive_json()
+        assert persons_evt == {"type": "persons_changed"}
+
+    # 4. New connection sees updated snapshot including last_face
+    with client.websocket_connect("/api/ws") as ws2:
+        snap2 = ws2.receive_json()
+        assert snap2["type"] == "snapshot"
+        lab = snap2["cameras"]["laboratorio"]
+        assert lab["occupancy"] is True
+        assert lab["person_count"] == 1
+        assert lab["status"] == "online"
+        assert lab["last_face"] is not None
+        assert lab["last_face"]["person"] == "Maxuel"
