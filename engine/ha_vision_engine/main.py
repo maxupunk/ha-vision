@@ -126,6 +126,10 @@ def create_app(
 ) -> FastAPI:
     """Construct the FastAPI application with wired storage, services, and VisionEngine."""
     configure_logging()
+    with contextlib.suppress(Exception):
+        import cv2
+
+        cv2.setNumThreads(1)
     env_opts = EngineRuntimeOptions.from_env()
 
     resolved_data_dir = data_dir if data_dir is not None else env_opts.data_dir

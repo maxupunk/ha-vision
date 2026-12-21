@@ -44,6 +44,121 @@ RECORD_STREAM_TAIL_S = 5.0
 RECORD_STREAM_WARMUP_S = 0.5
 SNAPSHOT_CACHE_TTL_S = 1.0
 RECOGNIZED_FACE_INTERVAL_S = 1.0
+RECORD_BURST_MAX_S = 20.0
+RECORD_RECOGNIZED_GRACE_S = 2.0
+RECORD_RECHECK_INTERVAL_S = 60.0
+
+
+class RecordBurstController:
+    """Manages on-demand 4K record-stream bursts to eliminate idle FFmpeg CPU/RAM.
+
+    Opens the dedicated high-res stream on occupancy arrival, person-count increase, or
+    periodic recheck (only while unrecognized). Closes it promptly once all active face
+    tracks are recognized (after ``recognized_grace_s``) or after ``burst_max_s`` so
+    prolonged room occupancy keeps only the lightweight substream running.
+    """
+
+    def __init__(
+        self,
+        *,
+        burst_max_s: float = RECORD_BURST_MAX_S,
+        recognized_grace_s: float = RECORD_RECOGNIZED_GRACE_S,
+        recheck_interval_s: float = RECORD_RECHECK_INTERVAL_S,
+    ) -> None:
+        self._burst_max_s = max(0.0, float(burst_max_s))
+        self._recognized_grace_s = max(0.0, float(recognized_grace_s))
+        self._recheck_interval_s = max(0.0, float(recheck_interval_s))
+        self._burst_active = False
+        self._burst_started_at: float | None = None
+        self._recognized_at: float | None = None
+        self._last_burst_ended_at: float | None = None
+        self._peak_persons = 0
+        self._session_recognized = False
+
+    @property
+    def active(self) -> bool:
+        return self._burst_active
+
+    @property
+    def session_recognized(self) -> bool:
+        return self._session_recognized
+
+    def reset(self) -> None:
+        """Clear all burst and occupancy-session state."""
+        self._burst_active = False
+        self._burst_started_at = None
+        self._recognized_at = None
+        self._last_burst_ended_at = None
+        self._peak_persons = 0
+        self._session_recognized = False
+
+    def _start_burst(self, now: float) -> None:
+        self._burst_active = True
+        self._burst_started_at = now
+        self._recognized_at = None
+
+    def on_occupancy(
+        self,
+        *,
+        occupied: bool,
+        person_count: int,
+        turned_on: bool,
+        now: float,
+    ) -> bool:
+        """Update burst eligibility from a substream occupancy tick."""
+        if not occupied:
+            return False
+        if turned_on:
+            self._peak_persons = max(1, person_count)
+            self._session_recognized = False
+            self._last_burst_ended_at = None
+            self._start_burst(now)
+            return True
+        if person_count > self._peak_persons:
+            self._peak_persons = person_count
+            self._start_burst(now)
+            return True
+        if (
+            not self._burst_active
+            and not self._session_recognized
+            and self._recheck_interval_s > 0.0
+            and self._last_burst_ended_at is not None
+            and (now - self._last_burst_ended_at) >= self._recheck_interval_s
+        ):
+            self._start_burst(now)
+            return True
+        return self._burst_active
+
+    def on_face_finalized(self) -> None:
+        """Record that at least one face shot passed and was processed in this session."""
+        self._session_recognized = True
+
+    def should_close_burst(self, *, all_tracks_recognized: bool, now: float) -> bool:
+        """Return True when the active 4K burst should close to save resources."""
+        if not self._burst_active:
+            return False
+        if all_tracks_recognized:
+            if self._recognized_at is None:
+                self._recognized_at = now
+            if (now - self._recognized_at) >= self._recognized_grace_s:
+                self._burst_active = False
+                self._recognized_at = None
+                self._last_burst_ended_at = now
+                self._session_recognized = True
+                return True
+        else:
+            self._recognized_at = None
+
+        if (
+            self._burst_max_s > 0.0
+            and self._burst_started_at is not None
+            and (now - self._burst_started_at) >= self._burst_max_s
+        ):
+            self._burst_active = False
+            self._recognized_at = None
+            self._last_burst_ended_at = now
+            return True
+        return False
 
 
 class InferenceProxy:
@@ -76,6 +191,9 @@ class CameraWorker:
         record_warmup_s: float = RECORD_STREAM_WARMUP_S,
         snapshot_cache_ttl_s: float = SNAPSHOT_CACHE_TTL_S,
         recognized_face_interval_s: float = RECOGNIZED_FACE_INTERVAL_S,
+        record_burst_max_s: float = RECORD_BURST_MAX_S,
+        record_recognized_grace_s: float = RECORD_RECOGNIZED_GRACE_S,
+        record_recheck_interval_s: float = RECORD_RECHECK_INTERVAL_S,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._lock = threading.RLock()
@@ -102,6 +220,11 @@ class CameraWorker:
         )
         self._best_shot = BestShotSelector(settings)
         self._cooldown = RecognitionCooldown(settings.recognition_cooldown_s)
+        self._burst = RecordBurstController(
+            burst_max_s=record_burst_max_s,
+            recognized_grace_s=record_recognized_grace_s,
+            recheck_interval_s=record_recheck_interval_s,
+        )
 
         self._status: CameraStatus = "disabled" if not config.enabled else "starting"
         self._error: str | None = None
@@ -147,6 +270,7 @@ class CameraWorker:
                 self._occupancy.reset()
                 self._motion.reset()
                 self._best_shot.reset()
+                self._burst.reset()
                 self._face_active = False
                 self._off_ts = None
                 self._off_mono = None
@@ -259,6 +383,7 @@ class CameraWorker:
                 self._motion.reset()
                 self._occupancy.reset()
                 self._best_shot.reset()
+                self._burst.reset()
                 self._face_active = False
                 self._off_ts = None
                 self._off_mono = None
@@ -410,6 +535,8 @@ class CameraWorker:
                     bbox=cand.bbox,
                 )
                 self._events.on_best_face(shot, match)
+                with self._lock:
+                    self._burst.on_face_finalized()
             except Exception:
                 logger.exception("Error finalizing best face shot for camera %s", cam_id)
 
@@ -507,6 +634,13 @@ class CameraWorker:
                             elif occ.turned_off and self._face_active:
                                 self._off_ts = frame_ts
                                 self._off_mono = time.monotonic()
+                            burst_ts = mono_now if mono_now is not None else frame_ts
+                            want_record = self._burst.on_occupancy(
+                                occupied=occ.occupancy,
+                                person_count=occ.person_count,
+                                turned_on=occ.turned_on,
+                                now=burst_ts,
+                            )
                         if occ.changed:
                             self._emit_state(occ.occupancy, occ.person_count, frame_ts)
                         if (
@@ -515,7 +649,7 @@ class CameraWorker:
                             and (occ.turned_on or occ.count_changed)
                         ):
                             self._emit_person_detected(len(persons), frame_bgr, frame_ts)
-                        if occ.occupancy and has_dedicated_record:
+                        if occ.occupancy and has_dedicated_record and want_record:
                             self._ensure_record_reader()
 
                     # Single-stream fallback: run face pipeline on detect frame while active
@@ -528,6 +662,7 @@ class CameraWorker:
                 rec_reader = self._get_record_reader() if has_dedicated_record else None
                 if has_dedicated_record and rec_reader is not None:
                     rec_item = rec_reader.read(timeout_s=0.02)
+                    rec_burst_ts: float | None = None
                     if rec_item is not None:
                         rec_frame, rec_ts = rec_item
                         frame_ts_seen = rec_ts
@@ -536,9 +671,32 @@ class CameraWorker:
                             if bool(getattr(rec_reader, "uses_monotonic_intervals", False))
                             else None
                         )
+                        rec_burst_ts = rec_mono if rec_mono is not None else rec_ts
                         self._store_latest_frame(rec_frame)
                         if not self._is_record_warming_up(rec_ts):
                             self._process_face_frame(rec_frame, rec_ts, mono_ts=rec_mono)
+                    elif use_mono_intervals:
+                        rec_burst_ts = time.monotonic()
+                    elif frame_ts_seen is not None:
+                        rec_burst_ts = frame_ts_seen
+
+                    if rec_burst_ts is not None:
+                        with self._lock:
+                            close_burst = (
+                                self._occupancy.occupied
+                                and self._burst.should_close_burst(
+                                    all_tracks_recognized=self._best_shot.all_tracks_recognized,
+                                    now=rec_burst_ts,
+                                )
+                            )
+                            flushed_burst = self._best_shot.flush_all() if close_burst else []
+                            if close_burst:
+                                self._last_face_infer_mono = None
+                                self._last_face_infer_ts = None
+                        if close_burst:
+                            flush_mono = time.monotonic() if use_mono_intervals else None
+                            self._finalize_candidates(flushed_burst, mono_ts=flush_mono)
+                            self._stop_record_reader()
 
                 # Shut down face tracking / record stream once occupancy OFF + tail elapsed
                 with self._lock:
@@ -558,6 +716,7 @@ class CameraWorker:
                     if ts_elapsed or mono_elapsed:
                         with self._lock:
                             flushed = self._best_shot.flush_all()
+                            self._burst.reset()
                             self._face_active = False
                             self._off_ts = None
                             self._off_mono = None

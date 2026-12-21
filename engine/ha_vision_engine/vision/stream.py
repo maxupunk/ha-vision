@@ -150,7 +150,17 @@ def build_ffmpeg_cmd(
     """
     expanded_url = expand_env_placeholders(url)
     resolved_threads = threads if threads is not None else (1 if hwaccel == "vaapi" else 2)
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-filter_threads",
+        "1",
+        "-filter_complex_threads",
+        "1",
+    ]
     if _is_rtsp_url(expanded_url):
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", str(timeout_us)])
     cmd.extend(

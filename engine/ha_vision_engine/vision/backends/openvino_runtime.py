@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,70 @@ import numpy as np
 from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
+
+
+def select_target_device(requested_device: str, available_devices: Sequence[str]) -> str:
+    """Resolve OpenVINO target device, preferring direct GPU over AUTO to avoid dual-compiling.
+
+    OpenVINO ``AUTO`` compiles and retains graphs on both CPU and GPU concurrently,
+    roughly doubling RSS and thread count. When ``AUTO`` is requested and an Intel GPU
+    is available, targeting ``GPU`` directly keeps weights single-resident in FP16
+    while preserving explicit CPU fallback on compilation error.
+    """
+    req = (requested_device or "AUTO").strip() or "AUTO"
+    if req.upper() != "AUTO":
+        return req
+    for dev in available_devices:
+        name = str(dev).strip()
+        if name.upper() == "GPU" or name.upper().startswith("GPU."):
+            return "GPU"
+    return "CPU"
+
+
+def resolve_cache_dir(cache_dir: str | Path | None = None) -> Path | None:
+    """Resolve writable OpenVINO compiled-model cache directory, or None if disabled/unavailable."""
+    if cache_dir is not None:
+        candidate = Path(cache_dir)
+    else:
+        raw_override = os.environ.get("HA_VISION_OV_CACHE_DIR")
+        if raw_override is not None:
+            cleaned = raw_override.strip()
+            if not cleaned or cleaned.lower() in ("none", "off", "false", "0"):
+                return None
+            candidate = Path(cleaned)
+        else:
+            data_dir = Path(os.environ.get("HA_VISION_DATA_DIR", "/data"))
+            if not data_dir.exists():
+                return None
+            candidate = data_dir / "ov_cache"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.debug("OpenVINO cache dir %s unavailable (%s); caching disabled", candidate, exc)
+        return None
+    return candidate
+
+
+def build_compile_config(
+    target_device: str,
+    *,
+    cache_dir: Path | None = None,
+    cpu_count: int | None = None,
+) -> dict[str, str]:
+    """Build low-overhead OpenVINO compile properties tuned for serialized single-stream latency."""
+    config: dict[str, str] = {
+        "PERFORMANCE_HINT": "LATENCY",
+        "NUM_STREAMS": "1",
+    }
+    upper = target_device.upper()
+    if upper == "GPU" or upper.startswith("GPU."):
+        config["INFERENCE_PRECISION_HINT"] = "f16"
+    elif upper == "CPU":
+        cores = cpu_count if cpu_count is not None else (os.cpu_count() or 2)
+        config["INFERENCE_NUM_THREADS"] = str(min(4, max(1, int(cores))))
+    if cache_dir is not None:
+        config["CACHE_DIR"] = str(cache_dir)
+    return config
 
 
 @dataclass(frozen=True)
@@ -112,20 +177,42 @@ class OpenVINOModel:
                 )
 
         requested_device = (device or "AUTO").strip() or "AUTO"
-        fallback_device = requested_device
+        available = list(getattr(self._core, "available_devices", []) or [])
+        target_device = select_target_device(requested_device, available)
+        cache_dir = resolve_cache_dir()
+        fallback_device = target_device
+
+        def _compile(dev: str) -> Any:
+            cfg = build_compile_config(dev, cache_dir=cache_dir)
+            try:
+                return self._core.compile_model(model, dev, cfg)
+            except TypeError:
+                return self._core.compile_model(model, dev)
+            except Exception as cfg_exc:
+                if not cfg:
+                    raise
+                logger.debug(
+                    "OpenVINO compile_model(%s, %s) with config %s failed (%s); retrying defaults",
+                    model_path.name,
+                    dev,
+                    cfg,
+                    cfg_exc,
+                )
+                return self._core.compile_model(model, dev)
+
         try:
-            compiled = self._core.compile_model(model, requested_device)
+            compiled = _compile(target_device)
         except Exception as exc:
-            if requested_device.upper() == "CPU":
+            if target_device.upper() == "CPU":
                 raise
             logger.warning(
                 "Failed to compile %s on device '%s' (%s); falling back to CPU",
                 model_path.name,
-                requested_device,
+                target_device,
                 exc,
             )
             fallback_device = "CPU"
-            compiled = self._core.compile_model(model, "CPU")
+            compiled = _compile("CPU")
 
         resolved_device = _resolve_execution_device(compiled, fallback=fallback_device)
         self._compiled = compiled
@@ -133,10 +220,11 @@ class OpenVINOModel:
         self._resolved_device = resolved_device
         self._num_outputs = len(compiled.outputs)
         logger.info(
-            "Loaded ONNX model %s on OpenVINO device %s (requested=%s)",
+            "Loaded ONNX model %s on OpenVINO device %s (requested=%s, target=%s)",
             model_path.name,
             resolved_device,
             requested_device,
+            target_device,
         )
 
     @property

@@ -27,8 +27,10 @@ def load_openvino_backends(
     models_dir: str | Path | None = None,
 ) -> OpenVINOBackends:
     """Load YOLO11n, SCRFD, and ArcFace ONNX models using a shared OpenVINO Core."""
+    import cv2
     import openvino as ov
 
+    cv2.setNumThreads(1)
     paths = resolve_model_paths(models_dir)
     core = ov.Core()
     person_det = OpenVINOYoloPersonDetector(paths.person_model, device=device, core=core)
