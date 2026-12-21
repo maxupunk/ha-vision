@@ -3,33 +3,29 @@
 from __future__ import annotations
 
 import logging
-import re
 import traceback
 from typing import Any
 
-from ha_vision_engine.contracts import redact_url
-
-_URL_WITH_CREDS_RE = re.compile(
-    r"(?P<url>[a-zA-Z][a-zA-Z0-9+.-]*://[^\s/\"'<>@]+:[^\s/\"'<>@]*@[^\s\"'<>]+)"
-)
+from ha_vision_engine.contracts import redact_text as _redact_text_str
 
 
 def redact_text(text: str | None) -> str | None:
-    """Redact credentials from any URLs embedded inside arbitrary text."""
+    """Redact URL userinfo and query/path credentials embedded inside arbitrary text."""
     if text is None:
         return None
-    return _URL_WITH_CREDS_RE.sub(lambda m: redact_url(m.group("url")), text)
+    return _redact_text_str(text)
 
 
 def _redact_arg(value: Any) -> Any:
-    """Redact URL credentials from strings, exceptions, and objects containing URLs."""
+    """Redact URL/query/path credentials from strings, exceptions, and other objects."""
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
         return redact_text(value)
     text = str(value)
-    if "://" in text:
-        return redact_text(text)
+    redacted = redact_text(text)
+    if redacted != text:
+        return redacted
     return value
 
 

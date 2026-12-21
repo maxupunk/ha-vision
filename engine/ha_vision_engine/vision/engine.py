@@ -17,9 +17,12 @@ from ha_vision_engine.contracts import (
     FaceMatcher,
     FaceShot,
     Match,
+    MissingEnvVarError,
     VisionEngineProtocol,
     VisionEvents,
     VisionSettings,
+    expand_env_placeholders,
+    redact_text,
 )
 from ha_vision_engine.vision.backends import load_openvino_backends
 from ha_vision_engine.vision.bestshot import BestShotCandidate, BestShotSelector
@@ -273,6 +276,15 @@ class VisionEngine(VisionEngineProtocol):
 
         self._ensure_models()
         stream_url = camera.record_url or camera.detect_url
+        try:
+            # Pre-flight check only; expanded URL is never stored, logged, or returned.
+            expand_env_placeholders(stream_url)
+        except MissingEnvVarError as exc:
+            err_msg = f"missing env {exc.env_var}"
+            logger.error("Cannot identify camera %s: %s", camera_id, err_msg)
+            self._events.on_camera_status(camera_id, "error", err_msg)
+            return []
+
         reader = self._reader_factory.create(
             stream_url,
             camera.face_fps,
@@ -389,7 +401,10 @@ class VisionEngine(VisionEngineProtocol):
         """Return diagnostic health snapshot of loaded models, device, and camera workers."""
         with self._lock:
             cameras_status = {
-                cam_id: {"status": worker.status, "error": worker.error}
+                cam_id: {
+                    "status": worker.status,
+                    "error": redact_text(worker.error) if worker.error else None,
+                }
                 for cam_id, worker in self._workers.items()
             }
             return {

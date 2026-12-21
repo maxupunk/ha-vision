@@ -303,3 +303,52 @@ async def test_camera_subentry_add_rtsp_ha_camera_and_reconfigure(hass: HomeAssi
     # Stable camera_id preserved across rename!
     assert updated_sub.data[CONF_CAMERA_ID] == "recepcao_assistencia"
     assert updated_sub.data[CONF_FPS] == 5.0
+
+
+async def test_camera_subentry_accepts_env_placeholder_rtsp_urls(hass: HomeAssistant) -> None:
+    """Verify _is_valid_stream_url and camera subentry flow accept {HA_VISION_*} URLs."""
+    from custom_components.ha_vision.config_flow import _is_valid_stream_url
+
+    detect_placeholder = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}"
+        "&channel=2&stream=1.sdp?real_stream"
+    )
+    record_placeholder = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}"
+        "&channel=2&stream=0.sdp?real_stream"
+    )
+    assert _is_valid_stream_url(detect_placeholder) is True
+    assert _is_valid_stream_url(record_placeholder) is True
+
+    entry = create_mock_entry(subentries=[])
+    fake_client = FakeEngineClient()
+    await setup_integration(hass, entry, fake_client)
+
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        res = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, SUBENTRY_TYPE_CAMERA),
+            context={"source": config_entries.SOURCE_USER},
+        )
+        res = await hass.config_entries.subentries.async_configure(
+            res["flow_id"],
+            {CONF_NAME: "NVR Canal 2", CONF_SOURCE_TYPE: SOURCE_TYPE_RTSP},
+        )
+        assert res["step_id"] == "rtsp"
+
+        res_done = await hass.config_entries.subentries.async_configure(
+            res["flow_id"],
+            {
+                CONF_NAME: "NVR Canal 2",
+                CONF_DETECT_URL: detect_placeholder,
+                CONF_RECORD_URL: record_placeholder,
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert res_done["type"] is FlowResultType.CREATE_ENTRY
+    sub = next(iter(entry.subentries.values()))
+    assert sub.data[CONF_DETECT_URL] == detect_placeholder
+    assert sub.data[CONF_RECORD_URL] == record_placeholder

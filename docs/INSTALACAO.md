@@ -46,18 +46,27 @@ cd engine
 cp docker-compose.example.yml docker-compose.yml
 ```
 
-Edite o arquivo `docker-compose.yml` (ou defina um arquivo `.env` ao lado dele) ajustando sua chave secreta `HA_VISION_API_KEY`:
+Edite o arquivo `docker-compose.yml` e crie um arquivo `.env` ao lado dele (restringindo as permissões para proteger senhas e chaves):
+
+```bash
+chmod 600 .env
+```
+
+Exemplo de `.env`:
 
 ```env
 HA_VISION_API_KEY=sua-chave-secreta-forte
 HA_VISION_DEVICE=AUTO
 HA_VISION_HWACCEL=vaapi
+# Senhas de NVR/câmeras usadas via placeholder {HA_VISION_*} nas URLs RTSP:
+HA_VISION_NVR_PASSWORD=senha-do-nvr
 ```
 
-> **Dica sobre `HA_VISION_DEVICE` e `HA_VISION_HWACCEL`:**
-> - `HA_VISION_DEVICE=AUTO`: o OpenVINO prioriza automaticamente a iGPU Intel (`GPU`) com fallback transparente para `CPU` se o dispositivo não estiver acessível.
-> - `HA_VISION_HWACCEL=vaapi`: habilita decodificação RTSP por hardware no FFmpeg usando `/dev/dri`. Caso sua câmera ou ambiente apresente instabilidade com VAAPI, altere para `HA_VISION_HWACCEL=none` (decodificação por CPU mantendo a inferência na GPU).
-> - Se o container não conseguir acessar `/dev/dri/renderD128`, adicione o GID retornado por `stat -c '%g' /dev/dri/renderD128` em `group_add:` no `docker-compose.yml`.
+> **Boas práticas para deploy no NAS (Docker Compose):**
+> - **Bind em localhost:** quando o Home Assistant roda no mesmo servidor/NAS, restrinja a porta em `docker-compose.yml` para `"127.0.0.1:8765:8765"` (ou use rede Docker interna) para evitar expor a porta do engine na LAN.
+> - **Permissões do `.env`:** mantenha `chmod 600 .env` e passe as variáveis `HA_VISION_*` ao container via `env_file: .env` (ou seção `environment:`).
+> - **Aceleração Intel iGPU (`/dev/dri`):** mantenha `devices: ["/dev/dri:/dev/dri"]`. Se o container não conseguir acessar `/dev/dri/renderD128`, adicione o GID retornado por `stat -c '%g' /dev/dri/renderD128` em `group_add:` no `docker-compose.yml`.
+> - **`HA_VISION_DEVICE` e `HA_VISION_HWACCEL`:** `HA_VISION_DEVICE=AUTO` prioriza a iGPU Intel (`GPU`) com fallback automático para `CPU`; `HA_VISION_HWACCEL=vaapi` ativa decodificação RTSP por hardware no FFmpeg (altere para `none` se alguma câmera apresentar instabilidade com VAAPI).
 
 Construa e inicie o container (o build baixa e exporta automaticamente os modelos ONNX `yolo11n.onnx`, `det_10g.onnx` e `w600k_r50.onnx` dentro da imagem):
 
@@ -111,7 +120,11 @@ cp -r custom_components/ha_vision /caminho/para/ha-config/custom_components/
    - **Porta:** `8765`.
    - **Chave de API (`API Key`):** exatamente o valor de `HA_VISION_API_KEY` configurado no Docker Compose (ou deixe vazio se não tiver definido chave).
 4. Após conectar, adicione suas câmeras diretamente pela integração (**Adicionar entrada / Câmera**):
-   - **Via RTSP (recomendado para NVR):** informe a URL do **substream** (`detect_url`, ex.: `rtsp://user:pass@10.0.0.10:554/cam/realmonitor?channel=4&subtype=1`) e opcionalmente a URL do **stream principal** (`record_url`, `subtype=0`) para reconhecimento facial em alta resolução.
+   - **Via RTSP (recomendado para NVR):** informe a URL do **substream** (`detect_url`) e opcionalmente a URL do **stream principal** (`record_url`) para reconhecimento facial em alta resolução.
+   - **Placeholders de segredo `{HA_VISION_*}` (estilo Frigate — recomendado):** em vez de salvar a senha real do NVR no Home Assistant, use um placeholder com prefixo `HA_VISION_` (ex.: `rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}&channel=2&stream=1.sdp?real_stream`).
+     - Apenas variáveis que seguem `{HA_VISION_[A-Z0-9_]+}` são expandidas, exclusivamente dentro do `ha-vision-engine` no momento de montar o comando FFmpeg/FFprobe.
+     - Configurações salvas, API, logs e diagnósticos preservam o placeholder (e mascaram automaticamente credenciais `user:pass@` e parâmetros como `password=`, `token=`, `api_key=`).
+     - Se uma variável `{HA_VISION_*}` referenciada estiver ausente ou vazia no container, a câmera entra em status `error` com a mensagem `missing env HA_VISION_...` sem derrubar o engine.
    - **Via entidade `camera.*` do HA:** selecione diretamente uma câmera já existente (ex.: `camera.campainha_assistencia`).
 5. Ajuste os limiares globais (confiança de reconhecimento, nitidez mínima, tamanho mínimo do rosto, janela de melhor foto, retenção) em **Configurar (Options)** sempre que quiser.
 

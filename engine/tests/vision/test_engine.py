@@ -367,3 +367,73 @@ def test_engine_identify_waits_for_delayed_first_frame_before_burst_window() -> 
         assert match.person_id == "maxuel"
     finally:
         engine.stop()
+
+
+def test_engine_missing_env_var_sets_camera_error_in_loop_and_identify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ha_vision_engine.vision.stream import FFmpegFrameReaderFactory
+
+    monkeypatch.delenv("HA_VISION_X", raising=False)
+    placeholder_url = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_X}"
+        "&channel=2&stream=1.sdp?real_stream"
+    )
+    events = RecordingEvents()
+    engine = VisionEngine(
+        settings=VisionSettings(),
+        events=events,
+        matcher=FaceIndex(),
+        person_detector=FakePersonDetector(),
+        face_detector=FakeFaceDetector(),
+        face_embedder=FakeFaceEmbedder(),
+        reader_factory=FFmpegFrameReaderFactory(timeout_s=1.0),
+    )
+
+    try:
+        engine.apply_cameras(
+            [
+                CameraConfig(
+                    id="nvr_cam",
+                    name="NVR Cam",
+                    detect_url=placeholder_url,
+                    enabled=True,
+                ),
+                CameraConfig(
+                    id="nvr_cam_disabled",
+                    name="NVR Cam Disabled",
+                    detect_url=placeholder_url,
+                    enabled=False,
+                ),
+            ]
+        )
+
+        assert _wait_until(
+            lambda: any(
+                st.camera_id == "nvr_cam"
+                and st.status == "error"
+                and st.error == "missing env HA_VISION_X"
+                for st in events.statuses
+            ),
+            timeout_s=3.0,
+        )
+        health = engine.health()
+        assert health["cameras"]["nvr_cam"] == {
+            "status": "error",
+            "error": "missing env HA_VISION_X",
+        }
+
+        # identify() handles missing env var gracefully without crashing or blocking
+        start = time.monotonic()
+        results = engine.identify("nvr_cam_disabled", duration_s=1.0, connect_timeout_s=5.0)
+        elapsed = time.monotonic() - start
+        assert results == []
+        assert elapsed < 1.0
+        assert any(
+            st.camera_id == "nvr_cam_disabled"
+            and st.status == "error"
+            and st.error == "missing env HA_VISION_X"
+            for st in events.statuses
+        )
+    finally:
+        engine.stop()

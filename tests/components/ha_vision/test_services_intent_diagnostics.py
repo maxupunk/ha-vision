@@ -221,3 +221,57 @@ async def test_diagnostics_redacts_api_key_and_rtsp_credentials(hass: HomeAssist
     assert diag["engine_health"]["status"] == "ok"
 
     await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_diagnostics_redacts_query_path_credentials(hass: HomeAssistant) -> None:
+    """Diagnostics must redact query/path credentials while preserving placeholders."""
+    fake_client = FakeEngineClient()
+    nvr_url = (
+        "rtsp://10.0.0.10:554/user=teste&password=SECRET&channel=2&stream=1.sdp?real_stream"
+    )
+    token_url = "rtsp://10.0.0.10:554/stream?token=TOK999&api_key=KEY888&channel=1"
+    placeholder_url = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}"
+        "&channel=2&stream=1.sdp?real_stream"
+    )
+    entry = create_mock_entry(
+        api_key="top-secret-key-999",
+        subentries=[
+            make_rtsp_camera_subentry(
+                name="NVR",
+                camera_id="nvr_ch2",
+                detect_url=nvr_url,
+                record_url=token_url,
+            ),
+            make_rtsp_camera_subentry(
+                name="NVR Placeholder",
+                camera_id="nvr_placeholder",
+                detect_url=placeholder_url,
+                record_url=placeholder_url,
+            ),
+        ],
+    )
+    await setup_integration(hass, entry, fake_client)
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    serialized = str(diag)
+    assert "SECRET" not in serialized
+    assert "TOK999" not in serialized
+    assert "KEY888" not in serialized
+
+    subs_by_cam = {
+        sub["data"]["camera_id"]: sub["data"]
+        for sub in diag["entry"]["subentries"].values()
+    }
+    assert (
+        subs_by_cam["nvr_ch2"]["detect_url"]
+        == "rtsp://10.0.0.10:554/user=teste&password=***&channel=2&stream=1.sdp?real_stream"
+    )
+    assert (
+        subs_by_cam["nvr_ch2"]["record_url"]
+        == "rtsp://10.0.0.10:554/stream?token=***&api_key=***&channel=1"
+    )
+    assert subs_by_cam["nvr_placeholder"]["detect_url"] == placeholder_url
+    assert subs_by_cam["nvr_placeholder"]["record_url"] == placeholder_url
+
+    await hass.config_entries.async_unload(entry.entry_id)

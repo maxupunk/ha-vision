@@ -225,6 +225,62 @@ def test_rtsp_credential_redaction_in_status_and_logs(
     assert "***:***@10.0.0.10:554/ch1" in tb_record.exc_text
 
 
+def test_nvr_query_path_redaction_and_placeholder_preservation(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+    monkeypatch,
+) -> None:
+    client, engine, _, app = api_env
+    nvr_secret_url = (
+        "rtsp://10.0.0.10:554/user=teste&password=SECRET&channel=2&stream=1.sdp?real_stream"
+    )
+    nvr_placeholder_url = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}"
+        "&channel=2&stream=1.sdp?real_stream"
+    )
+    monkeypatch.setenv("HA_VISION_NVR_PASSWORD", "SECRET")
+
+    # Config storage and API responses must keep placeholder form, never expanded secret
+    cam = _sample_camera("nvr_cam")
+    cam["detect_url"] = nvr_placeholder_url
+    cam["record_url"] = nvr_placeholder_url
+    put_resp = client.put("/api/config", json={"settings": {}, "cameras": [cam]})
+    assert put_resp.status_code == 200
+    assert put_resp.json()["cameras"][0]["detect_url"] == nvr_placeholder_url
+    assert "SECRET" not in put_resp.text
+
+    get_resp = client.get("/api/config")
+    assert get_resp.status_code == 200
+    assert get_resp.json()["cameras"][0]["detect_url"] == nvr_placeholder_url
+    assert "SECRET" not in get_resp.text
+
+    # Camera status errors containing query/path credentials must be redacted
+    engine.events.on_camera_status("nvr_cam", "error", f"ffmpeg failed opening {nvr_secret_url}")
+    snapshot = app.state.state_store.build_snapshot_message()
+    cam_err = snapshot["cameras"]["nvr_cam"]["error"]
+    assert cam_err is not None
+    assert "SECRET" not in cam_err
+    assert (
+        "rtsp://10.0.0.10:554/user=teste&password=***&channel=2&stream=1.sdp?real_stream"
+        in cam_err
+    )
+
+    # CredentialRedactionFilter redacts NVR query/path credentials in msg, args, and exceptions
+    filt = CredentialRedactionFilter()
+    rec = logging.LogRecord(
+        name="test",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="Failed stream %s (%s)",
+        args=(nvr_secret_url, RuntimeError("bad auth on user=teste&password=SECRET&channel=2")),
+        exc_info=None,
+    )
+    assert filt.filter(rec) is True
+    rendered = rec.getMessage()
+    assert "SECRET" not in rendered
+    assert "password=***&channel=2" in rendered
+
+
 def test_default_create_app_wires_real_vision_engine_gracefully(tmp_path: Path) -> None:
     """Verify default factory wires real VisionEngine + FaceIndex even without ONNX files."""
     from ha_vision_engine.main import create_app

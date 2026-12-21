@@ -12,7 +12,13 @@ from collections.abc import Callable
 import numpy as np
 from numpy.typing import NDArray
 
-from ha_vision_engine.contracts import CameraStatus, redact_text, redact_url
+from ha_vision_engine.contracts import (
+    CameraStatus,
+    MissingEnvVarError,
+    expand_env_placeholders,
+    redact_text,
+    redact_url,
+)
 from ha_vision_engine.vision.protocols import FrameReader, FrameReaderFactory, StatusCallback
 
 logger = logging.getLogger(__name__)
@@ -64,9 +70,13 @@ def build_ffprobe_cmd(
     analyzeduration_us: int = DEFAULT_ANALYZE_DURATION_US,
     probesize_bytes: int = DEFAULT_PROBE_SIZE_BYTES,
 ) -> list[str]:
-    """Build low-latency ``ffprobe`` command to determine video stream ``(width, height)``."""
+    """Build low-latency ``ffprobe`` command to determine video stream ``(width, height)``.
+
+    Expands ``{HA_VISION_*}`` placeholders solely in the returned command list.
+    """
+    expanded_url = expand_env_placeholders(url)
     cmd = ["ffprobe", "-v", "error"]
-    if _is_rtsp_url(url):
+    if _is_rtsp_url(expanded_url):
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", str(timeout_us)])
     cmd.extend(
         [
@@ -80,7 +90,7 @@ def build_ffprobe_cmd(
             "stream=width,height",
             "-of",
             "csv=p=0:s=x",
-            url,
+            expanded_url,
         ]
     )
     return cmd
@@ -96,9 +106,13 @@ def build_ffmpeg_cmd(
     analyzeduration_us: int = DEFAULT_ANALYZE_DURATION_US,
     probesize_bytes: int = DEFAULT_PROBE_SIZE_BYTES,
 ) -> list[str]:
-    """Build low-latency ``ffmpeg`` command decoding a stream to raw ``bgr24`` frames."""
+    """Build low-latency ``ffmpeg`` command decoding a stream to raw ``bgr24`` frames.
+
+    Expands ``{HA_VISION_*}`` placeholders solely in the returned command list.
+    """
+    expanded_url = expand_env_placeholders(url)
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
-    if _is_rtsp_url(url):
+    if _is_rtsp_url(expanded_url):
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", str(timeout_us)])
     cmd.extend(
         [
@@ -114,7 +128,7 @@ def build_ffmpeg_cmd(
     )
     if hwaccel == "vaapi":
         cmd.extend(["-hwaccel", "vaapi", "-hwaccel_device", vaapi_device])
-    cmd.extend(["-i", url])
+    cmd.extend(["-i", expanded_url])
     if fps > 0:
         cmd.extend(["-vf", f"fps={fps:.3f}"])
     cmd.extend(
@@ -144,12 +158,11 @@ def probe_stream_dimensions(
 
     All error messages are sanitized to redact embedded URL credentials before raising.
     """
+    cmd = build_ffprobe_cmd(url, timeout_us=int(timeout_s * 1_000_000))
     if use_cache:
         cached = _get_cached_dimensions(url, cache_ttl_s)
         if cached is not None:
             return cached
-
-    cmd = build_ffprobe_cmd(url, timeout_us=int(timeout_s * 1_000_000))
     try:
         proc = runner(
             cmd,
@@ -262,6 +275,7 @@ class FFmpegFrameReader(FrameReader):
         self._proc: subprocess.Popen[bytes] | None = None
         self._proc_lock = threading.Lock()
         self._last_status: CameraStatus | None = None
+        self._last_error: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -273,9 +287,10 @@ class FFmpegFrameReader(FrameReader):
 
     def _emit_status(self, status: CameraStatus, error: str | None = None) -> None:
         safe_error = redact_text(error) if error else None
-        if status == self._last_status and safe_error is None:
+        if status == self._last_status and safe_error == self._last_error:
             return
         self._last_status = status
+        self._last_error = safe_error
         if self._on_status is not None:
             try:
                 self._on_status(status, safe_error)
@@ -436,6 +451,19 @@ class FFmpegFrameReader(FrameReader):
                     backoff,
                 )
                 self._emit_status("offline", err_line)
+            except MissingEnvVarError as exc:
+                self._terminate_proc()
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=0.5)
+                if self._stop_event.is_set():
+                    break
+                err_msg = f"missing env {exc.env_var}"
+                logger.error(
+                    "Missing required environment variable %s for stream %s",
+                    exc.env_var,
+                    self._safe_url,
+                )
+                self._emit_status("error", err_msg)
             except Exception as exc:
                 self._terminate_proc()
                 if stderr_thread is not None:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
@@ -23,38 +24,84 @@ QualityReason = Literal[
     "moving",
 ]
 
+_ENV_PLACEHOLDER_RE = re.compile(r"\{(HA_VISION_[A-Z0-9_]+)\}")
 _URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_PARAM_CREDENTIAL_RE = re.compile(
+    r"((?i:password|passwd|pwd|pass|token|api_key|apikey))="
+    r"(?!\{HA_VISION_[A-Z0-9_]+\}(?:[&\s;?]|$))[^&\s;?]+"
+)
+
+
+class MissingEnvVarError(ValueError):
+    """Raised when a URL references a ``{HA_VISION_*}`` env var that is unset or empty."""
+
+    def __init__(self, env_var: str) -> None:
+        self.env_var = env_var
+        super().__init__(f"missing env {env_var}")
+
+
+def expand_env_placeholders(
+    url: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Expand ``{HA_VISION_[A-Z0-9_]+}`` placeholders in *url* from environment variables.
+
+    Only variables with the ``HA_VISION_`` prefix are expanded; arbitrary placeholders
+    such as ``{PATH}`` or ``{HOME}`` are left untouched. Callers must only invoke this
+    when building ffmpeg/ffprobe commands and must never store, return, or log the
+    expanded URL.
+    """
+    if "{HA_VISION_" not in url:
+        return url
+
+    env = os.environ if environ is None else environ
+
+    def _replace(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        value = env.get(var_name)
+        if not value:
+            raise MissingEnvVarError(var_name)
+        return value
+
+    return _ENV_PLACEHOLDER_RE.sub(_replace, url)
 
 
 def redact_text(text: str) -> str:
-    """Redact any embedded URL credentials (``user:pass@`` or ``user@``) in arbitrary text."""
-    if not text or "://" not in text:
+    """Redact embedded URL userinfo and query/path credential params in arbitrary text."""
+    if not text:
         return text
 
-    def _replace(match: re.Match[str]) -> str:
-        scheme = match.group(1)
-        userinfo = match.group(2)
-        return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
+    result = text
+    if "://" in result:
 
-    return _URL_USERINFO_RE.sub(_replace, text)
+        def _replace(match: re.Match[str]) -> str:
+            scheme = match.group(1)
+            userinfo = match.group(2)
+            return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
+
+        result = _URL_USERINFO_RE.sub(_replace, result)
+
+    return _PARAM_CREDENTIAL_RE.sub(r"\1=***", result)
 
 
 def redact_url(url: str | None) -> str:
-    """Return URL with any embedded user:password credentials redacted for safe logging."""
+    """Return URL with embedded userinfo and query/path credentials redacted."""
     if not url:
         return ""
     try:
         parts = urlsplit(url)
     except ValueError:
         return "<invalid-url>"
-    if parts.username is None and parts.password is None:
-        return url
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port = f":{parts.port}" if parts.port is not None else ""
-    netloc = f"***:***@{host}{port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    sanitized = url
+    if parts.username is not None or parts.password is not None:
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port is not None else ""
+        netloc = f"***:***@{host}{port}"
+        sanitized = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return _PARAM_CREDENTIAL_RE.sub(r"\1=***", sanitized)
 
 
 @dataclass(frozen=True)

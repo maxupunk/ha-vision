@@ -15,12 +15,17 @@ from .hub import HaVisionConfigEntry
 TO_REDACT = {CONF_API_KEY, "password", "token", "secret"}
 
 _URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+_PARAM_CREDENTIALS_RE = re.compile(
+    r"((?i:password|passwd|pwd|pass|token|api_key|apikey))="
+    r"(?!\{HA_VISION_[A-Z0-9_]+\}(?:[&\s;?]|$))[^&\s;?]+"
+)
 
 
 def redact_url_credentials(value: Any) -> Any:
-    """Recursively redact embedded user:pass credentials inside stream URLs."""
+    """Recursively redact embedded URL user:pass and query/path credentials."""
     if isinstance(value, str):
-        return _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}@", value)
+        redacted = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}@", value)
+        return _PARAM_CREDENTIALS_RE.sub(r"\1=***", redacted)
     if isinstance(value, dict):
         return {key: redact_url_credentials(val) for key, val in value.items()}
     if isinstance(value, list):
