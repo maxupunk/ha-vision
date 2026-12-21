@@ -181,11 +181,14 @@ class VisionService:
         self._engine.set_enabled(camera_id, enabled)
         return updated
 
-    def get_latest_camera_image(self, camera_id: str, kind: str) -> bytes:
-        """Return the latest cached ``person`` or ``face`` JPEG for a camera."""
-        if kind not in ("person", "face"):
+    async def get_latest_camera_image(self, camera_id: str, kind: str) -> bytes:
+        """Return the latest ``person``, ``face``, or live ``snapshot`` JPEG for a camera."""
+        if kind == "snapshot":
+            data = await asyncio.to_thread(self._engine.get_latest_frame_jpeg, camera_id)
+        elif kind in ("person", "face"):
+            data = self._state_store.get_latest_jpeg(camera_id, kind)
+        else:
             raise BadRequestError(f"Unsupported camera image kind: {kind!r}")
-        data = self._state_store.get_latest_jpeg(camera_id, kind)
         if data is None:
             raise NotFoundError(f"No latest {kind} image available for camera {camera_id!r}.")
         return data
@@ -229,7 +232,11 @@ class VisionService:
                 )
                 saved_review = True
 
-            self._state_store.set_latest_face(camera_id, crop_jpeg=shot.crop_jpeg)
+            self._state_store.set_latest_face(
+                camera_id,
+                crop_jpeg=shot.crop_jpeg,
+                ts=float(shot.ts),
+            )
             results.append(
                 {
                     "person_id": match.person_id if known else None,
@@ -587,7 +594,7 @@ class VisionService:
             "id": sample.id,
             "person_id": sample.person_id,
             "source": sample.source,
-            "quality": sample.quality,
+            "quality": _normalize_quality(sample.quality),
             "created_at": _format_iso_ts(sample.created_at),
             "image_url": f"/api/images/sample/{sample.id}.jpg",
         }
@@ -602,10 +609,17 @@ class VisionService:
             "predicted_person": face.predicted_person_name,
             "confidence": round(float(face.confidence), 4),
             "status": face.status,
-            "quality": face.quality,
+            "quality": _normalize_quality(face.quality),
             "image_url": f"/api/images/face/{face.id}.jpg",
             "snapshot_url": f"/api/images/snapshot/{face.id}.jpg",
         }
+
+
+def _normalize_quality(quality: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = dict(quality)
+    if normalized.get("pitch") is None:
+        normalized["pitch"] = 0.0
+    return normalized
 
 
 def _format_iso_ts(ts: float) -> str:
@@ -618,7 +632,7 @@ def _dict_to_settings(
     base: VisionSettings | None = None,
 ) -> VisionSettings:
     defaults = asdict(base or VisionSettings())
-    filtered = {k: v for k, v in data.items() if k in defaults}
+    filtered = {k: v for k, v in data.items() if k in defaults and v is not None}
     defaults.update(filtered)
     return VisionSettings(**defaults)
 

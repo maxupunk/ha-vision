@@ -45,6 +45,7 @@ class EngineEventBridge:
     ) -> None:
         """Handle occupancy/count update from a camera worker thread."""
         self._state.update_state(camera_id, occupancy, person_count)
+        last_person_ts, last_face_ts = self._state.get_capture_timestamps(camera_id)
         self._ws.publish_from_thread(
             {
                 "type": "state",
@@ -52,6 +53,8 @@ class EngineEventBridge:
                 "occupancy": bool(occupancy),
                 "person_count": int(person_count),
                 "ts": float(ts),
+                "last_person_ts": last_person_ts,
+                "last_face_ts": last_face_ts,
             }
         )
 
@@ -63,7 +66,7 @@ class EngineEventBridge:
         ts: float,
     ) -> None:
         """Handle person detection snapshot from a camera worker thread."""
-        self._state.set_latest_person_jpeg(camera_id, snapshot_jpeg)
+        self._state.set_latest_person_jpeg(camera_id, snapshot_jpeg, ts=float(ts))
         self._ws.publish_from_thread(
             {
                 "type": "person_detected",
@@ -108,6 +111,7 @@ class EngineEventBridge:
             shot.camera_id,
             crop_jpeg=shot.crop_jpeg,
             last_face=last_face,
+            ts=float(shot.ts),
         )
 
         self._ws.publish_from_thread(

@@ -57,6 +57,7 @@ def make_quality(
     sharpness: float = 120.0,
     size: int = 128,
     yaw: float = 0.05,
+    pitch: float = 0.0,
     roll: float = 2.0,
     motion: float = 0.01,
     det_score: float = 0.95,
@@ -67,6 +68,7 @@ def make_quality(
         sharpness=sharpness,
         size=size,
         yaw=yaw,
+        pitch=pitch,
         roll=roll,
         motion=motion,
         det_score=det_score,
@@ -117,6 +119,8 @@ class FakeVisionEngine(VisionEngineProtocol):
 
         self.identify_handler: Callable[[str, float], list[tuple[FaceShot, Match]]] | None = None
         self.analyze_handler: Callable[[bytes], list[FaceShot]] | None = None
+        self.latest_frames: dict[str, bytes] = {}
+        self.latest_frame_handler: Callable[[str], bytes | None] | None = None
 
     def apply_cameras(self, cameras: list[CameraConfig]) -> None:
         self.cameras = list(cameras)
@@ -141,6 +145,11 @@ class FakeVisionEngine(VisionEngineProtocol):
         if self.analyze_handler is not None:
             return self.analyze_handler(jpeg)
         return [make_shot(camera_id="upload", seed=42)]
+
+    def get_latest_frame_jpeg(self, camera_id: str) -> bytes | None:
+        if self.latest_frame_handler is not None:
+            return self.latest_frame_handler(camera_id)
+        return self.latest_frames.get(camera_id)
 
     def health(self) -> dict[str, Any]:
         return {

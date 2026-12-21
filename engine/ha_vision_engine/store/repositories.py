@@ -30,6 +30,15 @@ def _decode_embedding(blob: bytes) -> NDArray[np.float32]:
     return np.frombuffer(blob, dtype=np.float32).copy()
 
 
+def _decode_quality(raw_json: str) -> dict[str, Any]:
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, dict):
+        return {"pitch": 0.0}
+    if parsed.get("pitch") is None:
+        parsed["pitch"] = 0.0
+    return parsed
+
+
 class ConfigRepository:
     """Persists global settings and camera configurations in the ``config`` table."""
 
@@ -377,7 +386,7 @@ class SampleRepository:
             source=cast(SampleSource, row["source"]),
             embedding=_decode_embedding(row["embedding"]),
             crop_path=str(row["crop_path"]),
-            quality=json.loads(row["quality_json"]),
+            quality=_decode_quality(row["quality_json"]),
             created_at=float(row["created_at"]),
         )
 
@@ -627,6 +636,6 @@ class FaceRepository:
             embedding=_decode_embedding(row["embedding"]),
             crop_path=str(row["crop_path"]),
             snapshot_path=str(row["snapshot_path"]),
-            quality=json.loads(row["quality_json"]),
+            quality=_decode_quality(row["quality_json"]),
             status=cast(FaceStatus, row["status"]),
         )

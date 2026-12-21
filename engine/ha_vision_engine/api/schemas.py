@@ -6,28 +6,54 @@ from pydantic import BaseModel, Field
 
 from ha_vision_engine.contracts import CameraConfig, VisionSettings
 
+_DEFAULT_SETTINGS = VisionSettings()
+
 
 class VisionSettingsSchema(BaseModel):
     """Global vision, quality-gate, hardware, and retention settings."""
 
-    recognition_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
-    review_margin: float = Field(default=0.10, ge=0.0, le=1.0)
-    min_face_size: int = Field(default=80, ge=16, le=2048)
-    min_sharpness: float = Field(default=60.0, ge=0.0)
-    max_motion: float = Field(default=0.08, ge=0.0, le=1.0)
-    max_yaw: float = Field(default=0.35, ge=0.0, le=1.0)
-    max_roll_deg: float = Field(default=20.0, ge=0.0, le=90.0)
-    min_det_score: float = Field(default=0.6, ge=0.0, le=1.0)
-    best_shot_window_s: float = Field(default=2.0, gt=0.0, le=30.0)
-    recognition_cooldown_s: float = Field(default=30.0, ge=0.0, le=3600.0)
-    device: str = Field(default="AUTO", min_length=1)
-    hwaccel: str = Field(default="none", min_length=1)
-    retention_days: int = Field(default=3, ge=0, le=365)
-    max_review_faces: int = Field(default=500, ge=0, le=100000)
+    recognition_threshold: float = Field(
+        default=_DEFAULT_SETTINGS.recognition_threshold, ge=0.0, le=1.0
+    )
+    review_margin: float = Field(default=_DEFAULT_SETTINGS.review_margin, ge=0.0, le=1.0)
+    min_face_size: int = Field(default=_DEFAULT_SETTINGS.min_face_size, ge=16, le=2048)
+    min_sharpness: float = Field(default=_DEFAULT_SETTINGS.min_sharpness, ge=0.0)
+    max_motion: float = Field(default=_DEFAULT_SETTINGS.max_motion, ge=0.0, le=1.0)
+    max_yaw: float = Field(default=_DEFAULT_SETTINGS.max_yaw, ge=0.0, le=1.0)
+    max_pitch: float = Field(default=_DEFAULT_SETTINGS.max_pitch, ge=0.0, le=1.0)
+    max_roll_deg: float = Field(default=_DEFAULT_SETTINGS.max_roll_deg, ge=0.0, le=90.0)
+    min_det_score: float = Field(default=_DEFAULT_SETTINGS.min_det_score, ge=0.0, le=1.0)
+    best_shot_window_s: float = Field(
+        default=_DEFAULT_SETTINGS.best_shot_window_s, gt=0.0, le=30.0
+    )
+    recognition_cooldown_s: float = Field(
+        default=_DEFAULT_SETTINGS.recognition_cooldown_s, ge=0.0, le=3600.0
+    )
+    device: str = Field(default=_DEFAULT_SETTINGS.device, min_length=1)
+    hwaccel: str = Field(default=_DEFAULT_SETTINGS.hwaccel, min_length=1)
+    retention_days: int = Field(default=_DEFAULT_SETTINGS.retention_days, ge=0, le=365)
+    max_review_faces: int = Field(
+        default=_DEFAULT_SETTINGS.max_review_faces, ge=0, le=100000
+    )
 
     def to_contract(self) -> VisionSettings:
         """Convert to immutable domain ``VisionSettings``."""
         return VisionSettings(**self.model_dump())
+
+
+class FaceQualitySchema(BaseModel):
+    """Quality metrics and gate outcome for a detected face."""
+
+    sharpness: float = 0.0
+    size: int = 0
+    yaw: float = 0.0
+    pitch: float = 0.0
+    roll: float = 0.0
+    motion: float = 0.0
+    det_score: float = 0.0
+    score: float = 0.0
+    passed: bool = False
+    reasons: list[str] = Field(default_factory=list)
 
 
 class CameraConfigSchema(BaseModel):

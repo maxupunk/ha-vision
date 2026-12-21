@@ -40,6 +40,8 @@ def test_websocket_snapshot_and_worker_thread_events(
         assert cam_state["occupancy"] is False
         assert cam_state["person_count"] == 0
         assert cam_state["last_face"] is None
+        assert cam_state["last_person_ts"] is None
+        assert cam_state["last_face_ts"] is None
 
         # 2. Emit events from a separate worker thread (just like real CameraWorker)
         def _worker() -> None:
@@ -73,6 +75,8 @@ def test_websocket_snapshot_and_worker_thread_events(
         }
         assert received[1]["occupancy"] is True
         assert received[1]["person_count"] == 1
+        assert received[1]["last_person_ts"] is None
+        assert received[1]["last_face_ts"] is None
         assert received[2]["count"] == 1
 
         face_evt = received[3]
@@ -82,18 +86,27 @@ def test_websocket_snapshot_and_worker_thread_events(
         assert face_evt["known"] is True
         assert face_evt["face_id"] is not None
 
-        # 3. REST mutation broadcasts persons_changed
+        # 3. Subsequent state event carries updated capture timestamps
+        engine.events.on_state("laboratorio", False, 0, 1700000020.0)
+        state_after = ws.receive_json()
+        assert state_after["type"] == "state"
+        assert state_after["last_person_ts"] == 1700000010.5
+        assert state_after["last_face_ts"] == 1700000011.0
+
+        # 4. REST mutation broadcasts persons_changed
         client.post("/api/persons", json={"name": "Debora"})
         persons_evt = ws.receive_json()
         assert persons_evt == {"type": "persons_changed"}
 
-    # 4. New connection sees updated snapshot including last_face
+    # 5. New connection sees updated snapshot including last_face and capture timestamps
     with client.websocket_connect("/api/ws") as ws2:
         snap2 = ws2.receive_json()
         assert snap2["type"] == "snapshot"
         lab = snap2["cameras"]["laboratorio"]
-        assert lab["occupancy"] is True
-        assert lab["person_count"] == 1
+        assert lab["occupancy"] is False
+        assert lab["person_count"] == 0
         assert lab["status"] == "online"
         assert lab["last_face"] is not None
         assert lab["last_face"]["person"] == "Maxuel"
+        assert lab["last_person_ts"] == 1700000010.5
+        assert lab["last_face_ts"] == 1700000011.0

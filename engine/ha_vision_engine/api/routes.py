@@ -173,11 +173,11 @@ async def patch_camera(
 @_auth_router.get("/api/cameras/{camera_id}/latest/{kind}.jpg")
 async def get_latest_camera_image(
     camera_id: str,
-    kind: Literal["person", "face"],
+    kind: Literal["person", "face", "snapshot"],
     service: VisionService = Depends(_get_service),
 ) -> Response:
-    """Serve latest person snapshot or face crop JPEG for a camera."""
-    data = service.get_latest_camera_image(camera_id, kind)
+    """Serve latest person snapshot, face crop, or live camera snapshot JPEG."""
+    data = await service.get_latest_camera_image(camera_id, kind)
     return Response(
         content=data,
         media_type="image/jpeg",

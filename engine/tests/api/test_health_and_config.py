@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -10,8 +12,9 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ha_vision_engine.contracts import Match
+from ha_vision_engine.contracts import Match, VisionEngineProtocol, VisionSettings
 from ha_vision_engine.services.redaction import CredentialRedactionFilter, redact_text
+from ha_vision_engine.store import Database
 from ha_vision_engine.vision.recognition.index import FaceIndex
 from tests.conftest import FakeVisionEngine, make_jpeg, make_shot
 
@@ -147,12 +150,115 @@ def test_latest_camera_images_404_then_jpeg(
     p_resp = client.get("/api/cameras/laboratorio/latest/person.jpg")
     assert p_resp.status_code == 200
     assert p_resp.headers["content-type"] == "image/jpeg"
+    assert p_resp.headers["cache-control"] == "no-store"
     assert p_resp.content == person_jpg
 
     f_resp = client.get("/api/cameras/laboratorio/latest/face.jpg")
     assert f_resp.status_code == 200
     assert f_resp.headers["content-type"] == "image/jpeg"
+    assert f_resp.headers["cache-control"] == "no-store"
     assert f_resp.content == shot.crop_jpeg
+
+
+def test_latest_camera_snapshot_404_then_jpeg(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    assert isinstance(engine, VisionEngineProtocol)
+    client.put("/api/config", json={"settings": {}, "cameras": [_sample_camera("laboratorio")]})
+
+    assert client.get("/api/cameras/laboratorio/latest/snapshot.jpg").status_code == 404
+    assert client.get("/api/cameras/unknown_cam/latest/snapshot.jpg").status_code == 404
+
+    live_jpg = make_jpeg(320, 180, (50, 90, 220))
+    engine.latest_frames["laboratorio"] = live_jpg
+
+    resp = client.get("/api/cameras/laboratorio/latest/snapshot.jpg")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.content == live_jpg
+
+
+def test_put_config_max_pitch_and_tightened_defaults(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+
+    # Initial defaults match tightened contracts.py defaults
+    initial = client.get("/api/config").json()["settings"]
+    assert initial["max_pitch"] == 0.28
+    assert initial["max_motion"] == 0.05
+    assert initial["min_det_score"] == 0.78
+    assert initial["min_sharpness"] == 80.0
+
+    # PUT with empty settings uses updated schema defaults
+    empty_put = client.put("/api/config", json={"settings": {}, "cameras": []})
+    assert empty_put.status_code == 200
+    empty_settings = empty_put.json()["settings"]
+    assert empty_settings["max_pitch"] == 0.28
+    assert empty_settings["max_motion"] == 0.05
+    assert empty_settings["min_det_score"] == 0.78
+    assert empty_settings["min_sharpness"] == 80.0
+
+    # PUT with custom max_pitch persists and syncs to VisionEngine
+    custom_put = client.put(
+        "/api/config",
+        json={"settings": {"max_pitch": 0.22}, "cameras": []},
+    )
+    assert custom_put.status_code == 200
+    assert custom_put.json()["settings"]["max_pitch"] == 0.22
+    assert engine.settings.max_pitch == 0.22
+
+    # Invalid max_pitch out of [0.0, 1.0] -> 422
+    bad_put = client.put(
+        "/api/config",
+        json={"settings": {"max_pitch": 1.5}, "cameras": []},
+    )
+    assert bad_put.status_code == 422
+
+
+def test_backwards_compat_sqlite_config_without_max_pitch(
+    make_test_app: Callable[..., tuple[FastAPI, FakeVisionEngine, FaceIndex]],
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "legacy_db"
+    db = Database(data_dir / "ha_vision.db")
+    legacy_settings = {
+        "recognition_threshold": 0.48,
+        "review_margin": 0.10,
+        "min_face_size": 80,
+        "min_sharpness": 60.0,
+        "max_motion": 0.08,
+        "max_yaw": 0.35,
+        "max_roll_deg": 20.0,
+        "min_det_score": 0.6,
+        "best_shot_window_s": 2.0,
+        "recognition_cooldown_s": 30.0,
+        "device": "CPU",
+        "hwaccel": "vaapi",
+        "retention_days": 3,
+        "max_review_faces": 500,
+        # Intentionally omitting max_pitch and adding an obsolete unknown key
+        "deprecated_flag": True,
+    }
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO config (key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("settings", json.dumps(legacy_settings), time.time()),
+        )
+    db.close()
+
+    app, engine, _ = make_test_app(data_dir=data_dir)
+    with TestClient(app) as client:
+        resp = client.get("/api/config")
+        assert resp.status_code == 200
+        loaded = resp.json()["settings"]
+        assert loaded["max_pitch"] == VisionSettings.max_pitch
+        assert loaded["recognition_threshold"] == 0.48
+        assert loaded["hwaccel"] == "vaapi"
+        assert "deprecated_flag" not in loaded
+        assert engine.settings.max_pitch == VisionSettings.max_pitch
 
 
 def test_rtsp_credential_redaction_in_status_and_logs(

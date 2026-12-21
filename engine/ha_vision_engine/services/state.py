@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,8 @@ class CameraRuntimeState:
     status: str = "starting"
     error: str | None = None
     last_face: dict[str, Any] | None = None
+    last_person_ts: float | None = None
+    last_face_ts: float | None = None
     latest_person_jpeg: bytes | None = None
     latest_face_jpeg: bytes | None = None
 
@@ -30,6 +33,8 @@ class CameraRuntimeState:
             "status": self.status,
             "error": self.error,
             "last_face": dict(self.last_face) if self.last_face is not None else None,
+            "last_person_ts": self.last_person_ts,
+            "last_face_ts": self.last_face_ts,
         }
 
 
@@ -80,11 +85,19 @@ class RuntimeStateStore:
             state.occupancy = bool(occupancy)
             state.person_count = int(person_count)
 
-    def set_latest_person_jpeg(self, camera_id: str, jpeg: bytes) -> None:
-        """Store latest person detection snapshot JPEG."""
+    def set_latest_person_jpeg(
+        self,
+        camera_id: str,
+        jpeg: bytes,
+        *,
+        ts: float | None = None,
+    ) -> None:
+        """Store latest person detection snapshot JPEG and capture timestamp."""
+        capture_ts = time.time() if ts is None else float(ts)
         with self._lock:
             state = self._cameras.setdefault(camera_id, CameraRuntimeState())
             state.latest_person_jpeg = jpeg
+            state.last_person_ts = capture_ts
 
     def set_latest_face(
         self,
@@ -92,13 +105,29 @@ class RuntimeStateStore:
         *,
         crop_jpeg: bytes,
         last_face: dict[str, Any] | None = None,
+        ts: float | None = None,
     ) -> None:
-        """Store latest face crop JPEG and optional last_face metadata."""
+        """Store latest face crop JPEG, capture timestamp, and optional last_face metadata."""
+        if ts is not None:
+            capture_ts = float(ts)
+        elif last_face is not None and last_face.get("ts") is not None:
+            capture_ts = float(last_face["ts"])
+        else:
+            capture_ts = time.time()
         with self._lock:
             state = self._cameras.setdefault(camera_id, CameraRuntimeState())
             state.latest_face_jpeg = crop_jpeg
+            state.last_face_ts = capture_ts
             if last_face is not None:
                 state.last_face = dict(last_face)
+
+    def get_capture_timestamps(self, camera_id: str) -> tuple[float | None, float | None]:
+        """Return ``(last_person_ts, last_face_ts)`` for a camera."""
+        with self._lock:
+            state = self._cameras.get(camera_id)
+            if state is None:
+                return None, None
+            return state.last_person_ts, state.last_face_ts
 
     def update_status(self, camera_id: str, status: str, error: str | None) -> None:
         """Update camera stream status and error message."""

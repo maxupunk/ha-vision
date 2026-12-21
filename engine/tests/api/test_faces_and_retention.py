@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import time
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from ha_vision_engine.api.schemas import FaceQualitySchema
 from ha_vision_engine.contracts import Match
 from ha_vision_engine.vision.recognition.index import FaceIndex
-from tests.conftest import FakeVisionEngine, make_embedding, make_jpeg, make_shot
+from tests.conftest import FakeVisionEngine, make_embedding, make_jpeg, make_quality, make_shot
 
 
 def test_review_queue_rule_assign_existing_and_new_person(
@@ -216,4 +220,90 @@ def test_assign_and_sample_edge_cases(
         ).status_code
         == 404
     )
+
+
+def test_backwards_compat_legacy_quality_json_without_pitch(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, app = api_env
+    pid = client.post("/api/persons", json={"name": "LegacyPerson"}).json()["id"]
+
+    legacy_quality = {
+        "sharpness": 115.0,
+        "size": 120,
+        "yaw": 0.08,
+        "roll": 3.5,
+        "motion": 0.02,
+        "det_score": 0.91,
+        "score": 0.84,
+        "passed": True,
+        "reasons": [],
+    }
+    emb_blob = make_embedding(99).tobytes()
+    crop_path = app.state.media.save_jpeg("face", "legacy_face", make_jpeg())
+    snap_path = app.state.media.save_jpeg("snapshot", "legacy_face", make_jpeg())
+    sample_path = app.state.media.save_jpeg("sample", "legacy_sample", make_jpeg())
+
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO faces (
+                id, camera_id, ts, predicted_person_id, confidence,
+                embedding, crop_path, snapshot_path, quality_json, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy_face",
+                "laboratorio",
+                time.time(),
+                None,
+                0.2,
+                emb_blob,
+                crop_path,
+                snap_path,
+                json.dumps(legacy_quality),
+                "pending",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO samples (
+                id, person_id, source, embedding, crop_path, quality_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy_sample",
+                pid,
+                "upload",
+                emb_blob,
+                sample_path,
+                json.dumps(legacy_quality),
+                time.time(),
+            ),
+        )
+
+    # Reading legacy rows via API backfills pitch=0.0 cleanly
+    faces = client.get("/api/faces?status=pending").json()["items"]
+    assert len(faces) == 1
+    assert faces[0]["quality"]["pitch"] == 0.0
+    parsed_face_q = FaceQualitySchema.model_validate(faces[0]["quality"])
+    assert parsed_face_q.pitch == 0.0
+
+    samples = client.get(f"/api/persons/{pid}/samples").json()
+    assert len(samples) == 1
+    assert samples[0]["quality"]["pitch"] == 0.0
+
+    # FaceQualitySchema itself also defaults missing pitch to 0.0
+    assert FaceQualitySchema.model_validate(legacy_quality).pitch == 0.0
+
+    # New faces preserve real pitch value
+    engine.events.on_best_face(
+        make_shot(camera_id="laboratorio", seed=100, quality=make_quality(pitch=0.14)),
+        Match(None, 0.2),
+    )
+    all_faces = client.get("/api/faces?status=pending").json()["items"]
+    newest = next(f for f in all_faces if f["id"] != "legacy_face")
+    assert newest["quality"]["pitch"] == 0.14
 
