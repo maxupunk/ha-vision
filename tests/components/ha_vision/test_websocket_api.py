@@ -449,3 +449,110 @@ async def test_ws_requires_admin_and_handles_missing_entry(
     resp = await non_admin_ws.receive_json()
     assert resp["success"] is False
     assert resp["error"]["code"] == "unauthorized"
+
+
+async def test_ws_cameras_add_placeholder_validation_and_reload(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_read_only_access_token: str,
+) -> None:
+    """Test ha_vision/cameras/add with placeholder URLs, validation, admin check, and reload."""
+    from unittest.mock import patch
+
+    from .conftest import FakeEngineClient, create_mock_entry, setup_integration
+
+    entry = create_mock_entry(subentries=[])
+    fake_client = FakeEngineClient()
+    await setup_integration(hass, entry, fake_client)
+
+    detect_url = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}"
+        "&channel=2&stream=1.sdp?real_stream"
+    )
+    record_url = (
+        "rtsp://10.0.0.10:554/user=teste&password={HA_VISION_NVR_PASSWORD}"
+        "&channel=2&stream=0.sdp?real_stream"
+    )
+
+    # Non-admin user is rejected
+    non_admin_ws = await hass_ws_client(hass, access_token=hass_read_only_access_token)
+    await non_admin_ws.send_json(
+        {
+            "id": 1,
+            "type": "ha_vision/cameras/add",
+            "name": "Recepção Assistência",
+            "detect_url": detect_url,
+            "record_url": record_url,
+        }
+    )
+    resp_unauth = await non_admin_ws.receive_json()
+    assert resp_unauth["success"] is False
+    assert resp_unauth["error"]["code"] == "unauthorized"
+
+    ws = await hass_ws_client(hass)
+
+    # Invalid URL is rejected
+    await ws.send_json(
+        {
+            "id": 2,
+            "type": "ha_vision/cameras/add",
+            "name": "Recepção Assistência",
+            "detect_url": "not-a-valid-url",
+        }
+    )
+    resp_invalid = await ws.receive_json()
+    assert resp_invalid["success"] is False
+    assert resp_invalid["error"]["code"] == "invalid_url"
+
+    # Valid RTSP camera with {HA_VISION_NVR_PASSWORD} succeeds and reloads entities + config
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        await ws.send_json(
+            {
+                "id": 3,
+                "type": "ha_vision/cameras/add",
+                "name": "Recepção Assistência",
+                "detect_url": detect_url,
+                "record_url": record_url,
+                "fps": 3.0,
+                "face_fps": 5.0,
+            }
+        )
+        resp_ok = await ws.receive_json()
+        await hass.async_block_till_done()
+
+    assert resp_ok["success"] is True
+    result = resp_ok["result"]
+    assert result["camera_id"] == "recepcao_assistencia"
+    assert result["title"] == "Recepção Assistência"
+    assert result["subentry_id"] in entry.subentries
+
+    sub = entry.subentries[result["subentry_id"]]
+    assert sub.data["detect_url"] == detect_url
+    assert sub.data["record_url"] == record_url
+    assert sub.data["fps"] == 3.0
+    assert sub.data["face_fps"] == 5.0
+
+    # Reload pushed config to engine and created expected camera entities
+    assert any(
+        cam.id == "recepcao_assistencia" and cam.detect_url == detect_url
+        for cam in fake_client.pushed_configs[-1].cameras
+    )
+    assert hass.states.get("binary_sensor.recepcao_assistencia_person_occupancy") is not None
+
+    # Duplicate camera slug is rejected
+    await ws.send_json(
+        {
+            "id": 4,
+            "type": "ha_vision/cameras/add",
+            "name": "Recepcao Assistencia",
+            "detect_url": detect_url,
+        }
+    )
+    resp_dup = await ws.receive_json()
+    assert resp_dup["success"] is False
+    assert resp_dup["error"]["code"] == "duplicate_camera"
+
+    await hass.config_entries.async_unload(entry.entry_id)

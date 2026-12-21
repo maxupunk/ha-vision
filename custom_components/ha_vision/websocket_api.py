@@ -4,17 +4,41 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import PurePosixPath
+from types import MappingProxyType
 from typing import Any, cast
 
 from homeassistant.components import websocket_api
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSubentry
+from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 import voluptuous as vol
 
 from .api import EngineConnectionError, EngineError
+from .config_flow import build_camera_subentry_data
 from .const import (
+    CONF_CAMERA_ENTITY_ID,
+    CONF_DETECT_URL,
+    CONF_FACE_FPS,
+    CONF_FPS,
+    CONF_HEARTBEAT_S,
+    CONF_MIN_FRAMES_ON,
+    CONF_MOTION_THRESHOLD,
+    CONF_OFF_DELAY_S,
+    CONF_PERSON_CONFIDENCE,
+    CONF_RECORD_URL,
+    CONF_SOURCE_TYPE,
+    DEFAULT_FACE_FPS,
+    DEFAULT_FPS,
+    DEFAULT_HEARTBEAT_S,
+    DEFAULT_MIN_FRAMES_ON,
+    DEFAULT_MOTION_THRESHOLD,
+    DEFAULT_OFF_DELAY_S,
+    DEFAULT_PERSON_CONFIDENCE,
     DOMAIN,
+    SOURCE_TYPE_HA_CAMERA,
+    SOURCE_TYPE_RTSP,
+    SUBENTRY_TYPE_CAMERA,
     signal_camera_state,
     signal_connection_changed,
     signal_faces_changed,
@@ -40,6 +64,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
         ws_faces_discard,
         ws_faces_bulk_discard,
         ws_faces_delete,
+        ws_cameras_add,
         ws_cameras_set_enabled,
         ws_cameras_identify,
         ws_cameras_capture_sample,
@@ -83,6 +108,39 @@ def _resolve_entry(
         msg["id"],
         "not_found",
         "No loaded HA Vision config entry found",
+    )
+    return None
+
+
+def _resolve_config_entry(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> ConfigEntry | None:
+    """Resolve an HA Vision config entry for subentry mutations (safe during reloads)."""
+    entry_id: str | None = msg.get("entry_id")
+    if entry_id:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is None or entry.domain != DOMAIN:
+            connection.send_error(
+                msg["id"],
+                "not_found",
+                f"HA Vision entry '{entry_id}' was not found",
+            )
+            return None
+        return entry
+
+    entries = hass.config_entries.async_entries(DOMAIN)
+    loaded = [e for e in entries if e.state is ConfigEntryState.LOADED]
+    if loaded:
+        return loaded[0]
+    if entries:
+        return entries[0]
+
+    connection.send_error(
+        msg["id"],
+        "not_found",
+        "No HA Vision config entry found",
     )
     return None
 
@@ -575,6 +633,95 @@ async def ws_faces_delete(
         return
 
     connection.send_result(msg["id"], {"deleted": True, "face_id": msg["face_id"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_vision/cameras/add",
+        vol.Optional("entry_id"): str,
+        vol.Required(CONF_NAME): str,
+        vol.Optional(CONF_SOURCE_TYPE, default=SOURCE_TYPE_RTSP): vol.In(
+            [SOURCE_TYPE_RTSP, SOURCE_TYPE_HA_CAMERA]
+        ),
+        vol.Optional(CONF_DETECT_URL): vol.Any(str, None),
+        vol.Optional(CONF_RECORD_URL): vol.Any(str, None),
+        vol.Optional(CONF_CAMERA_ENTITY_ID): vol.Any(str, None),
+        vol.Optional(CONF_FPS, default=DEFAULT_FPS): vol.All(
+            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
+        ),
+        vol.Optional(CONF_FACE_FPS, default=DEFAULT_FACE_FPS): vol.All(
+            vol.Coerce(float), vol.Range(min=1.0, max=15.0)
+        ),
+        vol.Optional(CONF_PERSON_CONFIDENCE, default=DEFAULT_PERSON_CONFIDENCE): vol.All(
+            vol.Coerce(float), vol.Range(min=0.1, max=0.95)
+        ),
+        vol.Optional(CONF_MIN_FRAMES_ON, default=DEFAULT_MIN_FRAMES_ON): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=10)
+        ),
+        vol.Optional(CONF_OFF_DELAY_S, default=DEFAULT_OFF_DELAY_S): vol.All(
+            vol.Coerce(float), vol.Range(min=1.0, max=120.0)
+        ),
+        vol.Optional(CONF_MOTION_THRESHOLD, default=DEFAULT_MOTION_THRESHOLD): vol.All(
+            vol.Coerce(float), vol.Range(min=0.005, max=0.2)
+        ),
+        vol.Optional(CONF_HEARTBEAT_S, default=DEFAULT_HEARTBEAT_S): vol.All(
+            vol.Coerce(float), vol.Range(min=1.0, max=60.0)
+        ),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_cameras_add(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Add a new camera subentry and trigger entry reload/sync."""
+    entry = _resolve_config_entry(hass, connection, msg)
+    if entry is None:
+        return
+
+    camera_id, data, errors = build_camera_subentry_data(
+        entry,
+        name=msg[CONF_NAME],
+        source_type=msg[CONF_SOURCE_TYPE],
+        user_input=msg,
+    )
+    if errors:
+        field, err_code = next(iter(errors.items()))
+        connection.send_error(
+            msg["id"],
+            err_code,
+            f"Invalid camera configuration ({field}: {err_code})",
+        )
+        return
+
+    title = data[CONF_NAME]
+    subentry = ConfigSubentry(
+        data=MappingProxyType(data),
+        subentry_type=SUBENTRY_TYPE_CAMERA,
+        title=title,
+        unique_id=camera_id,
+    )
+    try:
+        hass.config_entries.async_add_subentry(entry, subentry)
+    except ValueError as err:
+        connection.send_error(msg["id"], "duplicate_camera", str(err))
+        return
+
+    # async_add_subentry fires registered update listeners (which call async_reload).
+    # Reload explicitly only if no update listener is attached on a loaded entry.
+    if entry.state is ConfigEntryState.LOADED and not entry.update_listeners:
+        await hass.config_entries.async_reload(entry.entry_id)
+
+    connection.send_result(
+        msg["id"],
+        {
+            "subentry_id": subentry.subentry_id,
+            "camera_id": camera_id,
+            "title": title,
+        },
+    )
 
 
 @websocket_api.websocket_command(

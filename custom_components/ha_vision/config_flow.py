@@ -92,6 +92,99 @@ def _is_valid_stream_url(url: str) -> bool:
     return any(lowered.startswith(scheme) for scheme in _ALLOWED_STREAM_SCHEMES)
 
 
+def is_duplicate_camera_id(
+    entry: ConfigEntry,
+    camera_id: str,
+    *,
+    exclude_subentry_id: str | None = None,
+) -> bool:
+    """Return True if another camera subentry on *entry* already uses *camera_id*."""
+    for subentry in entry.subentries.values():
+        if subentry.subentry_type != SUBENTRY_TYPE_CAMERA:
+            continue
+        if exclude_subentry_id is not None and subentry.subentry_id == exclude_subentry_id:
+            continue
+        if camera_id_from_subentry(subentry) == camera_id:
+            return True
+    return False
+
+
+def build_camera_subentry_data(
+    entry: ConfigEntry,
+    *,
+    name: str,
+    source_type: str,
+    user_input: dict[str, Any],
+    reconfigure_subentry: ConfigSubentry | None = None,
+) -> tuple[str, dict[str, Any], dict[str, str]]:
+    """Validate and build normalized camera subentry data.
+
+    Returns ``(camera_id, data, errors)`` where ``errors`` maps field names (or ``"base"``)
+    to validation error codes.
+    """
+    errors: dict[str, str] = {}
+    clean_name = name.strip()
+    if reconfigure_subentry is not None:
+        camera_id = camera_id_from_subentry(reconfigure_subentry)
+        enabled = bool(reconfigure_subentry.data.get(CONF_ENABLED, True))
+        exclude_subentry_id: str | None = reconfigure_subentry.subentry_id
+    else:
+        camera_id = slugify(clean_name)
+        enabled = True
+        exclude_subentry_id = None
+
+    extra: dict[str, Any] = {}
+    if source_type == SOURCE_TYPE_RTSP:
+        detect_url = str(user_input.get(CONF_DETECT_URL) or "").strip()
+        record_url = str(user_input.get(CONF_RECORD_URL) or "").strip()
+        if not _is_valid_stream_url(detect_url):
+            errors[CONF_DETECT_URL] = "invalid_url"
+        elif record_url and not _is_valid_stream_url(record_url):
+            errors[CONF_RECORD_URL] = "invalid_url"
+        else:
+            extra = {
+                CONF_DETECT_URL: detect_url,
+                CONF_RECORD_URL: record_url or None,
+            }
+    elif source_type == SOURCE_TYPE_HA_CAMERA:
+        camera_entity_id = str(user_input.get(CONF_CAMERA_ENTITY_ID) or "").strip()
+        if not camera_entity_id:
+            errors[CONF_CAMERA_ENTITY_ID] = "missing_camera_entity"
+        else:
+            extra = {CONF_CAMERA_ENTITY_ID: camera_entity_id}
+    else:
+        errors[CONF_SOURCE_TYPE] = "invalid_source_type"
+
+    if not errors and (
+        not camera_id
+        or is_duplicate_camera_id(entry, camera_id, exclude_subentry_id=exclude_subentry_id)
+    ):
+        errors["base"] = "duplicate_camera"
+
+    if errors:
+        return camera_id, {}, errors
+
+    data: dict[str, Any] = {
+        CONF_CAMERA_ID: camera_id,
+        CONF_NAME: clean_name,
+        CONF_SOURCE_TYPE: source_type,
+        CONF_ENABLED: enabled,
+        CONF_FPS: float(user_input.get(CONF_FPS, DEFAULT_FPS)),
+        CONF_FACE_FPS: float(user_input.get(CONF_FACE_FPS, DEFAULT_FACE_FPS)),
+        CONF_PERSON_CONFIDENCE: float(
+            user_input.get(CONF_PERSON_CONFIDENCE, DEFAULT_PERSON_CONFIDENCE)
+        ),
+        CONF_MIN_FRAMES_ON: int(user_input.get(CONF_MIN_FRAMES_ON, DEFAULT_MIN_FRAMES_ON)),
+        CONF_OFF_DELAY_S: float(user_input.get(CONF_OFF_DELAY_S, DEFAULT_OFF_DELAY_S)),
+        CONF_MOTION_THRESHOLD: float(
+            user_input.get(CONF_MOTION_THRESHOLD, DEFAULT_MOTION_THRESHOLD)
+        ),
+        CONF_HEARTBEAT_S: float(user_input.get(CONF_HEARTBEAT_S, DEFAULT_HEARTBEAT_S)),
+        **extra,
+    }
+    return camera_id, data, {}
+
+
 async def _async_validate_engine_connection(
     hass: HomeAssistant,
     host: str,
@@ -420,54 +513,14 @@ class CameraSubentryFlowHandler(ConfigSubentryFlow):
 
     def _is_duplicate_camera_id(self, camera_id: str) -> bool:
         """Check whether another camera subentry already uses this camera_id."""
-        entry = self._get_entry()
         current_subentry_id = (
             self._reconfigure_subentry.subentry_id if self._reconfigure_subentry else None
         )
-        for subentry in entry.subentries.values():
-            if subentry.subentry_type != SUBENTRY_TYPE_CAMERA:
-                continue
-            if subentry.subentry_id == current_subentry_id:
-                continue
-            if camera_id_from_subentry(subentry) == camera_id:
-                return True
-        return False
-
-    def _finalize_camera_data(
-        self,
-        name: str,
-        source_type: str,
-        user_input: dict[str, Any],
-        extra: dict[str, Any],
-    ) -> tuple[str, dict[str, Any]]:
-        """Normalize camera subentry payload and determine stable camera_id."""
-        clean_name = name.strip()
-        if self._reconfigure_subentry is not None:
-            camera_id = camera_id_from_subentry(self._reconfigure_subentry)
-            enabled = bool(self._reconfigure_subentry.data.get(CONF_ENABLED, True))
-        else:
-            camera_id = slugify(clean_name)
-            enabled = True
-
-        data: dict[str, Any] = {
-            CONF_CAMERA_ID: camera_id,
-            CONF_NAME: clean_name,
-            CONF_SOURCE_TYPE: source_type,
-            CONF_ENABLED: enabled,
-            CONF_FPS: float(user_input.get(CONF_FPS, DEFAULT_FPS)),
-            CONF_FACE_FPS: float(user_input.get(CONF_FACE_FPS, DEFAULT_FACE_FPS)),
-            CONF_PERSON_CONFIDENCE: float(
-                user_input.get(CONF_PERSON_CONFIDENCE, DEFAULT_PERSON_CONFIDENCE)
-            ),
-            CONF_MIN_FRAMES_ON: int(user_input.get(CONF_MIN_FRAMES_ON, DEFAULT_MIN_FRAMES_ON)),
-            CONF_OFF_DELAY_S: float(user_input.get(CONF_OFF_DELAY_S, DEFAULT_OFF_DELAY_S)),
-            CONF_MOTION_THRESHOLD: float(
-                user_input.get(CONF_MOTION_THRESHOLD, DEFAULT_MOTION_THRESHOLD)
-            ),
-            CONF_HEARTBEAT_S: float(user_input.get(CONF_HEARTBEAT_S, DEFAULT_HEARTBEAT_S)),
-            **extra,
-        }
-        return camera_id, data
+        return is_duplicate_camera_id(
+            self._get_entry(),
+            camera_id,
+            exclude_subentry_id=current_subentry_id,
+        )
 
     async def async_step_user(
         self,
@@ -532,38 +585,26 @@ class CameraSubentryFlowHandler(ConfigSubentryFlow):
 
         if user_input is not None:
             name = str(user_input.get(CONF_NAME) or self._camera_name).strip()
-            detect_url = str(user_input.get(CONF_DETECT_URL, "")).strip()
-            record_url = str(user_input.get(CONF_RECORD_URL) or "").strip()
-
-            if not _is_valid_stream_url(detect_url):
-                errors[CONF_DETECT_URL] = "invalid_url"
-            elif record_url and not _is_valid_stream_url(record_url):
-                errors[CONF_RECORD_URL] = "invalid_url"
-            else:
-                camera_id, data = self._finalize_camera_data(
-                    name,
-                    SOURCE_TYPE_RTSP,
-                    user_input,
-                    {
-                        CONF_DETECT_URL: detect_url,
-                        CONF_RECORD_URL: record_url or None,
-                    },
-                )
-                if not camera_id or self._is_duplicate_camera_id(camera_id):
-                    errors["base"] = "duplicate_camera"
-                elif self._reconfigure_subentry is not None:
+            camera_id, data, errors = build_camera_subentry_data(
+                self._get_entry(),
+                name=name,
+                source_type=SOURCE_TYPE_RTSP,
+                user_input=user_input,
+                reconfigure_subentry=self._reconfigure_subentry,
+            )
+            if not errors:
+                if self._reconfigure_subentry is not None:
                     return self.async_update_and_abort(
                         self._get_entry(),
                         self._reconfigure_subentry,
                         title=name,
                         data=data,
                     )
-                else:
-                    return self.async_create_entry(
-                        title=name,
-                        data=data,
-                        unique_id=camera_id,
-                    )
+                return self.async_create_entry(
+                    title=name,
+                    data=data,
+                    unique_id=camera_id,
+                )
 
         schema = vol.Schema(
             {
@@ -572,10 +613,10 @@ class CameraSubentryFlowHandler(ConfigSubentryFlow):
                 ),
                 vol.Required(
                     CONF_DETECT_URL, default=defaults.get(CONF_DETECT_URL, "")
-                ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
                 vol.Optional(
                     CONF_RECORD_URL, default=defaults.get(CONF_RECORD_URL) or ""
-                ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
                 **_camera_tuning_fields(defaults),
             }
         )
@@ -596,32 +637,26 @@ class CameraSubentryFlowHandler(ConfigSubentryFlow):
 
         if user_input is not None:
             name = str(user_input.get(CONF_NAME) or self._camera_name).strip()
-            camera_entity_id = str(user_input.get(CONF_CAMERA_ENTITY_ID) or "").strip()
-
-            if not camera_entity_id:
-                errors[CONF_CAMERA_ENTITY_ID] = "missing_camera_entity"
-            else:
-                camera_id, data = self._finalize_camera_data(
-                    name,
-                    SOURCE_TYPE_HA_CAMERA,
-                    user_input,
-                    {CONF_CAMERA_ENTITY_ID: camera_entity_id},
-                )
-                if not camera_id or self._is_duplicate_camera_id(camera_id):
-                    errors["base"] = "duplicate_camera"
-                elif self._reconfigure_subentry is not None:
+            camera_id, data, errors = build_camera_subentry_data(
+                self._get_entry(),
+                name=name,
+                source_type=SOURCE_TYPE_HA_CAMERA,
+                user_input=user_input,
+                reconfigure_subentry=self._reconfigure_subentry,
+            )
+            if not errors:
+                if self._reconfigure_subentry is not None:
                     return self.async_update_and_abort(
                         self._get_entry(),
                         self._reconfigure_subentry,
                         title=name,
                         data=data,
                     )
-                else:
-                    return self.async_create_entry(
-                        title=name,
-                        data=data,
-                        unique_id=camera_id,
-                    )
+                return self.async_create_entry(
+                    title=name,
+                    data=data,
+                    unique_id=camera_id,
+                )
 
         schema_dict: dict[Any, Any] = {
             vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, "")): TextSelector(
