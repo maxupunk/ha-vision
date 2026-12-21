@@ -256,9 +256,13 @@ class VisionEngine(VisionEngineProtocol):
         self,
         camera_id: str,
         duration_s: float = 3.0,
+        *,
+        connect_timeout_s: float = 6.0,
     ) -> list[tuple[FaceShot, Match]]:
         """Burst-read a camera for ``duration_s`` and return best passing faces with matches.
 
+        Waits up to ``connect_timeout_s`` for the first frame to arrive (covering RTSP
+        stream startup latency) before starting the ``duration_s`` burst capture window.
         Works even when the camera's continuous detection switch is disabled.
         """
         with self._lock:
@@ -278,20 +282,38 @@ class VisionEngine(VisionEngineProtocol):
         selector = BestShotSelector(settings)
         candidates: list[BestShotCandidate] = []
         pre_thresh = min(0.25, max(0.05, settings.min_det_score * 0.5))
+        burst_s = max(0.1, float(duration_s))
+        wait_first_s = max(0.1, float(connect_timeout_s))
 
         reader.start()
         try:
-            deadline = time.monotonic() + max(0.1, float(duration_s))
-            while True:
-                remaining = deadline - time.monotonic()
+            # Phase 1: wait for the first frame up to connect_timeout_s
+            first_deadline = time.monotonic() + wait_first_s
+            first_item: tuple[NDArray[np.uint8], float] | None = None
+            while first_item is None:
+                remaining = first_deadline - time.monotonic()
                 if remaining <= 0.0:
                     break
-                item = reader.read(timeout_s=min(0.25, remaining))
-                if item is None:
-                    continue
-                frame_bgr, frame_ts = item
+                first_item = reader.read(timeout_s=min(0.25, remaining))
+
+            if first_item is not None:
+                frame_bgr, frame_ts = first_item
                 detections = self._detect_faces(frame_bgr, pre_thresh)
                 candidates.extend(selector.process_frame(frame_bgr, detections, frame_ts))
+
+                # Phase 2: run the burst capture window starting from frame #1 arrival
+                capture_deadline = time.monotonic() + burst_s
+                while True:
+                    remaining = capture_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    item = reader.read(timeout_s=min(0.25, remaining))
+                    if item is None:
+                        continue
+                    frame_bgr, frame_ts = item
+                    detections = self._detect_faces(frame_bgr, pre_thresh)
+                    candidates.extend(selector.process_frame(frame_bgr, detections, frame_ts))
+
             candidates.extend(selector.flush_all())
         finally:
             reader.stop()

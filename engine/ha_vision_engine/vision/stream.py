@@ -6,15 +6,50 @@ import logging
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
 
-from ha_vision_engine.contracts import CameraStatus, redact_url
+from ha_vision_engine.contracts import CameraStatus, redact_text, redact_url
 from ha_vision_engine.vision.protocols import FrameReader, FrameReaderFactory, StatusCallback
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ANALYZE_DURATION_US = 500_000
+DEFAULT_PROBE_SIZE_BYTES = 500_000
+DEFAULT_DIMENSIONS_CACHE_TTL_S = 300.0
+
+_DIMENSIONS_CACHE_LOCK = threading.Lock()
+_DIMENSIONS_CACHE: dict[str, tuple[tuple[int, int], float]] = {}
+
+
+def clear_dimensions_cache(url: str | None = None) -> None:
+    """Clear cached stream dimensions for one URL or all URLs."""
+    with _DIMENSIONS_CACHE_LOCK:
+        if url is None:
+            _DIMENSIONS_CACHE.clear()
+        else:
+            _DIMENSIONS_CACHE.pop(url, None)
+
+
+def _get_cached_dimensions(url: str, ttl_s: float) -> tuple[int, int] | None:
+    now = time.monotonic()
+    with _DIMENSIONS_CACHE_LOCK:
+        entry = _DIMENSIONS_CACHE.get(url)
+        if entry is None:
+            return None
+        dims, cached_at = entry
+        if (now - cached_at) > ttl_s:
+            _DIMENSIONS_CACHE.pop(url, None)
+            return None
+        return dims
+
+
+def _set_cached_dimensions(url: str, dims: tuple[int, int]) -> None:
+    with _DIMENSIONS_CACHE_LOCK:
+        _DIMENSIONS_CACHE[url] = (dims, time.monotonic())
 
 
 def _is_rtsp_url(url: str) -> bool:
@@ -22,13 +57,23 @@ def _is_rtsp_url(url: str) -> bool:
     return lowered.startswith("rtsp://") or lowered.startswith("rtsps://")
 
 
-def build_ffprobe_cmd(url: str, timeout_us: int = 10_000_000) -> list[str]:
-    """Build ``ffprobe`` command to determine video stream ``(width, height)``."""
+def build_ffprobe_cmd(
+    url: str,
+    timeout_us: int = 10_000_000,
+    *,
+    analyzeduration_us: int = DEFAULT_ANALYZE_DURATION_US,
+    probesize_bytes: int = DEFAULT_PROBE_SIZE_BYTES,
+) -> list[str]:
+    """Build low-latency ``ffprobe`` command to determine video stream ``(width, height)``."""
     cmd = ["ffprobe", "-v", "error"]
     if _is_rtsp_url(url):
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", str(timeout_us)])
     cmd.extend(
         [
+            "-analyzeduration",
+            str(analyzeduration_us),
+            "-probesize",
+            str(probesize_bytes),
             "-select_streams",
             "v:0",
             "-show_entries",
@@ -48,11 +93,25 @@ def build_ffmpeg_cmd(
     hwaccel: str = "none",
     timeout_us: int = 10_000_000,
     vaapi_device: str = "/dev/dri/renderD128",
+    analyzeduration_us: int = DEFAULT_ANALYZE_DURATION_US,
+    probesize_bytes: int = DEFAULT_PROBE_SIZE_BYTES,
 ) -> list[str]:
-    """Build ``ffmpeg`` command decoding a stream to raw ``bgr24`` frames on stdout."""
+    """Build low-latency ``ffmpeg`` command decoding a stream to raw ``bgr24`` frames."""
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     if _is_rtsp_url(url):
         cmd.extend(["-rtsp_transport", "tcp", "-timeout", str(timeout_us)])
+    cmd.extend(
+        [
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-analyzeduration",
+            str(analyzeduration_us),
+            "-probesize",
+            str(probesize_bytes),
+        ]
+    )
     if hwaccel == "vaapi":
         cmd.extend(["-hwaccel", "vaapi", "-hwaccel_device", vaapi_device])
     cmd.extend(["-i", url])
@@ -77,21 +136,35 @@ def probe_stream_dimensions(
     url: str,
     *,
     timeout_s: float = 10.0,
+    use_cache: bool = True,
+    cache_ttl_s: float = DEFAULT_DIMENSIONS_CACHE_TTL_S,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[int, int]:
-    """Probe ``(width, height)`` of a video/RTSP stream via ``ffprobe``."""
+    """Probe ``(width, height)`` of a video/RTSP stream via ``ffprobe``, with caching.
+
+    All error messages are sanitized to redact embedded URL credentials before raising.
+    """
+    if use_cache:
+        cached = _get_cached_dimensions(url, cache_ttl_s)
+        if cached is not None:
+            return cached
+
     cmd = build_ffprobe_cmd(url, timeout_us=int(timeout_s * 1_000_000))
-    proc = runner(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s + 2.0,
-        check=False,
-    )
+    try:
+        proc = runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 2.0,
+            check=False,
+        )
+    except Exception as exc:
+        raise RuntimeError(redact_text(str(exc))) from None
+
     if proc.returncode != 0:
         stderr = (proc.stderr or "").strip().splitlines()
         msg = stderr[-1] if stderr else f"ffprobe exited with code {proc.returncode}"
-        raise RuntimeError(msg)
+        raise RuntimeError(redact_text(msg))
     for line in (proc.stdout or "").splitlines():
         token = line.strip()
         if "x" in token:
@@ -102,6 +175,8 @@ def probe_stream_dimensions(
             except ValueError:
                 continue
             if width > 0 and height > 0:
+                if use_cache:
+                    _set_cached_dimensions(url, (width, height))
                 return width, height
     raise RuntimeError("ffprobe returned no valid video dimensions")
 
@@ -121,11 +196,36 @@ def _read_exact(stream, num_bytes: int) -> bytes | None:
     return bytes(buf)
 
 
+def _start_stderr_drainer(
+    stderr_pipe,
+    lines: deque[str],
+    *,
+    name: str,
+) -> threading.Thread | None:
+    """Continuously drain FFmpeg stderr into a bounded deque to prevent pipe deadlocks."""
+    if stderr_pipe is None:
+        return None
+
+    def _drain() -> None:
+        try:
+            for raw_line in iter(stderr_pipe.readline, b""):
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    lines.append(redact_text(text))
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_drain, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
 class FFmpegFrameReader(FrameReader):
     """Continuously decodes frames from an RTSP/video URL in a dedicated daemon thread.
 
     Maintains a latest-frame-only slot so slow consumers never build latency queues.
-    Automatically reconnects with exponential backoff when the stream drops.
+    Drains FFmpeg stderr asynchronously to avoid 64 KB pipe deadlocks and reconnects
+    with exponential backoff when the stream drops.
     """
 
     def __init__(
@@ -172,12 +272,13 @@ class FFmpegFrameReader(FrameReader):
         )
 
     def _emit_status(self, status: CameraStatus, error: str | None = None) -> None:
-        if status == self._last_status and error is None:
+        safe_error = redact_text(error) if error else None
+        if status == self._last_status and safe_error is None:
             return
         self._last_status = status
         if self._on_status is not None:
             try:
-                self._on_status(status, error)
+                self._on_status(status, safe_error)
             except Exception:
                 logger.exception("Error in stream status callback for %s", self._safe_url)
 
@@ -242,14 +343,21 @@ class FFmpegFrameReader(FrameReader):
     def _run_loop(self) -> None:
         backoff = self._backoff_initial_s
         effective_hwaccel = self._hwaccel
+        use_probe_cache = True
 
         while not self._stop_event.is_set():
             got_frame = False
+            stderr_lines: deque[str] = deque(maxlen=20)
+            stderr_thread: threading.Thread | None = None
             try:
                 if self._fixed_dimensions is not None:
                     width, height = self._fixed_dimensions
                 else:
-                    width, height = probe_stream_dimensions(self._url, timeout_s=self._timeout_s)
+                    width, height = probe_stream_dimensions(
+                        self._url,
+                        timeout_s=self._timeout_s,
+                        use_cache=use_probe_cache,
+                    )
                 frame_bytes = width * height * 3
 
                 cmd = build_ffmpeg_cmd(
@@ -276,6 +384,12 @@ class FFmpegFrameReader(FrameReader):
                 with self._proc_lock:
                     self._proc = proc
 
+                stderr_thread = _start_stderr_drainer(
+                    proc.stderr,
+                    stderr_lines,
+                    name=f"ffmpeg-stderr-{abs(hash(self._safe_url)) % 10000}",
+                )
+
                 stdout = proc.stdout
                 if stdout is None:
                     raise RuntimeError("FFmpeg stdout pipe unavailable")
@@ -287,32 +401,34 @@ class FFmpegFrameReader(FrameReader):
                     frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
                     if not got_frame:
                         got_frame = True
+                        use_probe_cache = True
                         backoff = self._backoff_initial_s
                         self._emit_status("online", None)
                     self._publish_frame(frame, time.time())
 
-                stderr_text = ""
-                if proc.stderr is not None:
-                    try:
-                        stderr_bytes = proc.stderr.read() or b""
-                        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-                    except Exception:
-                        stderr_text = ""
                 self._terminate_proc()
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=0.5)
 
                 if self._stop_event.is_set():
                     break
+
+                err_line = stderr_lines[-1] if stderr_lines else "stream ended"
+
+                if not got_frame:
+                    # Invalidate cached dimensions in case stream resolution changed
+                    clear_dimensions_cache(self._url)
+                    use_probe_cache = False
 
                 if not got_frame and effective_hwaccel == "vaapi":
                     logger.warning(
                         "VAAPI decode failed for %s (%s); falling back to software decode",
                         self._safe_url,
-                        stderr_text.splitlines()[-1] if stderr_text else "no frames",
+                        err_line,
                     )
                     effective_hwaccel = "none"
                     continue
 
-                err_line = stderr_text.splitlines()[-1] if stderr_text else "stream ended"
                 logger.warning(
                     "FFmpeg stream %s disconnected (%s); reconnecting in %.1fs",
                     self._safe_url,
@@ -322,15 +438,18 @@ class FFmpegFrameReader(FrameReader):
                 self._emit_status("offline", err_line)
             except Exception as exc:
                 self._terminate_proc()
+                if stderr_thread is not None:
+                    stderr_thread.join(timeout=0.5)
                 if self._stop_event.is_set():
                     break
+                safe_err = redact_text(str(exc))
                 logger.warning(
                     "Stream error for %s (%s); retrying in %.1fs",
                     self._safe_url,
-                    exc,
+                    safe_err,
                     backoff,
                 )
-                self._emit_status("offline", str(exc))
+                self._emit_status("offline", safe_err)
 
             if self._stop_event.wait(timeout=backoff):
                 break

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -21,6 +22,21 @@ QualityReason = Literal[
     "low_confidence",
     "moving",
 ]
+
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+
+
+def redact_text(text: str) -> str:
+    """Redact any embedded URL credentials (``user:pass@`` or ``user@``) in arbitrary text."""
+    if not text or "://" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        scheme = match.group(1)
+        userinfo = match.group(2)
+        return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
+
+    return _URL_USERINFO_RE.sub(_replace, text)
 
 
 def redact_url(url: str | None) -> str:

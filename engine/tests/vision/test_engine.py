@@ -311,3 +311,59 @@ def test_engine_serializes_inference_and_reconciles_cameras() -> None:
         assert engine.health()["cameras_count"] == 1
     finally:
         engine.stop()
+
+
+def test_engine_identify_waits_for_delayed_first_frame_before_burst_window() -> None:
+    import threading
+
+    emb = make_unit_embedding(55)
+    index = FaceIndex(threshold=0.45)
+    index.rebuild({"maxuel": [emb]})
+
+    sharp_img, bbox, lm = make_sharp_face_image(face_center=(160, 120), face_size=120)
+    record_url = "rtsp://10.0.0.10:554/slow_rtsp"
+    factory = FakeFrameReaderFactory()
+    engine = VisionEngine(
+        settings=VisionSettings(best_shot_window_s=0.15),
+        events=RecordingEvents(),
+        matcher=index,
+        person_detector=FakePersonDetector(),
+        face_detector=FakeFaceDetector(
+            lambda frame, thresh: [FaceDetection(bbox=bbox, score=0.95, landmarks=lm)]
+        ),
+        face_embedder=FakeFaceEmbedder(default_embedding=emb),
+        reader_factory=factory,
+    )
+
+    try:
+        engine.apply_cameras(
+            [
+                CameraConfig(
+                    id="cam_slow",
+                    name="Slow RTSP",
+                    detect_url=record_url,
+                    enabled=False,
+                )
+            ]
+        )
+
+        # Push frames ONLY after 0.35s (> duration_s=0.20s) to simulate RTSP startup latency
+        def delayed_feeder() -> None:
+            time.sleep(0.35)
+            reader = factory.readers_by_url[record_url][0]
+            reader.push(sharp_img, ts=1.0)
+            time.sleep(0.05)
+            reader.push(sharp_img, ts=1.2)
+
+        feeder = threading.Thread(target=delayed_feeder, daemon=True)
+        feeder.start()
+
+        results = engine.identify("cam_slow", duration_s=0.20, connect_timeout_s=2.0)
+        feeder.join(timeout=1.0)
+
+        assert len(results) == 1
+        shot, match = results[0]
+        assert shot.quality.passed is True
+        assert match.person_id == "maxuel"
+    finally:
+        engine.stop()
