@@ -61,6 +61,8 @@ class HaVisionCameraImageEntity(HaVisionCameraEntity, ImageEntity):
         state = self.camera_state
         if self._kind == "person":
             return state.last_person_ts
+        if state.last_face_ts is not None:
+            return state.last_face_ts
         if state.last_face is not None:
             return state.last_face.ts
         return None

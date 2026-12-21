@@ -18,6 +18,9 @@ from custom_components.ha_vision.const import (
     CONF_DEVICE,
     CONF_FPS,
     CONF_HWACCEL,
+    CONF_MAX_MOTION,
+    CONF_MAX_PITCH,
+    CONF_MIN_DET_SCORE,
     CONF_MIN_SHARPNESS,
     CONF_RECOGNITION_THRESHOLD,
     CONF_RECORD_URL,
@@ -27,7 +30,7 @@ from custom_components.ha_vision.const import (
     SOURCE_TYPE_RTSP,
     SUBENTRY_TYPE_CAMERA,
 )
-from custom_components.ha_vision.models import EngineConfig
+from custom_components.ha_vision.models import EngineConfig, VisionSettings
 
 from .conftest import FakeEngineClient, create_mock_entry, setup_integration
 
@@ -159,7 +162,13 @@ async def test_reconfigure_flow(hass: HomeAssistant) -> None:
 
 
 async def test_options_flow(hass: HomeAssistant) -> None:
-    """Test editing global VisionSettings via OptionsFlow."""
+    """Test editing global VisionSettings (including max_pitch and defaults) via OptionsFlow."""
+    defaults = VisionSettings()
+    assert defaults.max_motion == 0.05
+    assert defaults.min_det_score == 0.78
+    assert defaults.min_sharpness == 80.0
+    assert defaults.max_pitch == 0.28
+
     entry = create_mock_entry(subentries=[])
     fake_client = FakeEngineClient()
     await setup_integration(hass, entry, fake_client)
@@ -177,6 +186,9 @@ async def test_options_flow(hass: HomeAssistant) -> None:
             {
                 CONF_RECOGNITION_THRESHOLD: 0.55,
                 CONF_MIN_SHARPNESS: 85.0,
+                CONF_MAX_MOTION: 0.04,
+                CONF_MAX_PITCH: 0.24,
+                CONF_MIN_DET_SCORE: 0.80,
                 CONF_DEVICE: "GPU",
                 CONF_HWACCEL: "vaapi",
             },
@@ -186,6 +198,9 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     assert result2["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_RECOGNITION_THRESHOLD] == 0.55
     assert entry.options[CONF_MIN_SHARPNESS] == 85.0
+    assert entry.options[CONF_MAX_MOTION] == 0.04
+    assert entry.options[CONF_MAX_PITCH] == 0.24
+    assert entry.options[CONF_MIN_DET_SCORE] == 0.80
     assert entry.options[CONF_DEVICE] == "GPU"
     assert entry.options[CONF_HWACCEL] == "vaapi"
 

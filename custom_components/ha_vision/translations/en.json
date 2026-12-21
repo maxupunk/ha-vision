@@ -47,6 +47,7 @@
           "min_sharpness": "Minimum sharpness (Laplacian)",
           "max_motion": "Maximum face motion (stillness)",
           "max_yaw": "Maximum head yaw",
+          "max_pitch": "Maximum vertical head tilt (pitch)",
           "max_roll_deg": "Maximum head roll (degrees)",
           "min_det_score": "Minimum face detection score",
           "best_shot_window_s": "Best-shot collection window (s)",

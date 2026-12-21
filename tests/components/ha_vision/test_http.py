@@ -56,13 +56,32 @@ async def _register_views(hass: HomeAssistant) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kind", "item_id", "expected_method", "expected_args"),
+    ("kind", "item_id", "expected_method", "expected_args", "expected_cache"),
     [
-        ("face", "face-1", "get_image", ("face", "face-1")),
-        ("sample", "samp-1", "get_image", ("sample", "samp-1")),
-        ("snapshot", "snap-1", "get_image", ("snapshot", "snap-1")),
-        ("camera_person", "laboratorio", "get_camera_image", ("laboratorio", "person")),
-        ("camera_face", "laboratorio", "get_camera_image", ("laboratorio", "face")),
+        ("face", "face-1", "get_image", ("face", "face-1"), "private, max-age=60"),
+        ("sample", "samp-1", "get_image", ("sample", "samp-1"), "private, max-age=60"),
+        ("snapshot", "snap-1", "get_image", ("snapshot", "snap-1"), "private, max-age=60"),
+        (
+            "camera_person",
+            "laboratorio",
+            "get_camera_image",
+            ("laboratorio", "person"),
+            "private, max-age=60",
+        ),
+        (
+            "camera_face",
+            "laboratorio",
+            "get_camera_image",
+            ("laboratorio", "face"),
+            "private, max-age=60",
+        ),
+        (
+            "camera_snapshot",
+            "laboratorio",
+            "get_camera_image",
+            ("laboratorio", "snapshot"),
+            "no-store",
+        ),
     ],
 )
 async def test_image_proxy_signed_url_success(
@@ -72,6 +91,7 @@ async def test_image_proxy_signed_url_success(
     item_id: str,
     expected_method: str,
     expected_args: tuple[str, str],
+    expected_cache: str,
 ) -> None:
     """Signed image URLs work without Authorization headers (for browser <img> tags)."""
     entry, mock_client = _attach_mock_entry(hass)
@@ -84,7 +104,7 @@ async def test_image_proxy_signed_url_success(
     resp = await http_client.get(signed_url)
     assert resp.status == 200
     assert resp.content_type == "image/jpeg"
-    assert resp.headers.get("Cache-Control") == "private, max-age=60"
+    assert resp.headers.get("Cache-Control") == expected_cache
     assert await resp.read() == FAKE_JPEG
     getattr(mock_client, expected_method).assert_awaited_once_with(*expected_args)
 

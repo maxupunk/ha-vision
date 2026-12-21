@@ -41,6 +41,8 @@ const TRANSLATIONS = {
       guess: "Palpite",
       sharpness: "Nitidez",
       stillness: "Estabilidade",
+      stillnessHint:
+        "Estabilidade real medida em 3 quadros consecutivos (antes, durante e depois da captura)",
       size: "Tamanho",
       frontal: "Frontal",
       assignedToast: "Rosto atribuído e índice atualizado.",
@@ -105,6 +107,9 @@ const TRANSLATIONS = {
       identifying: "Identificando…",
       latestPerson: "Última pessoa",
       latestFace: "Último rosto",
+      liveSnapshot: "Ao vivo",
+      refreshSnapshot: "Atualizar imagem ao vivo",
+      offlineNoPreview: "Câmera offline",
       noImage: "Sem captura",
       identifyNoResults: "Nenhum rosto nítido detectado durante a captura.",
       identifyResultsTitle: "Resultado da identificação",
@@ -136,6 +141,7 @@ const TRANSLATIONS = {
       minSharpness: "Nitidez mínima (Laplaciano)",
       maxMotion: "Movimento máximo (estabilidade)",
       maxYaw: "Rotação lateral máxima (yaw)",
+      maxPitch: "Inclinação vertical máxima (pitch)",
       maxRoll: "Inclinação máxima (roll)",
       minDetScore: "Confiança mínima de detecção",
       bestShotWindow: "Janela de melhor quadro (best-shot)",
@@ -145,7 +151,7 @@ const TRANSLATIONS = {
       faces: "rostos",
       qualityExplainerTitle: "Como funciona o filtro \"rosto o mais parado possível\"",
       qualityExplainerBody:
-        "Durante uma janela curta (best-shot), o motor acompanha cada rosto quadro a quadro e descarta recortes borrados, pequenos, de perfil ou em movimento rápido. Apenas o quadro mais nítido e parado é usado para reconhecimento ou enviado para a fila de triagem.",
+        "Durante a janela best-shot, o motor exige estabilidade real em 3 quadros consecutivos (parado antes, durante e depois do frame escolhido), valida a nitidez na região interna do rosto e olhos e descarta rostos pequenos, de lado (yaw), tortos (roll) ou olhando muito para baixo/cima (pitch). Apenas o quadro mais nítido e realmente parado é usado para reconhecimento ou enviado para a fila de triagem.",
       manageIntegration: "Configurar câmeras e limiares no Home Assistant",
       manageIntegrationHint:
         "Adicione câmeras, ajuste FPS, histerese de presença e limiares diretamente nas opções nativas da integração.",
@@ -205,6 +211,8 @@ const TRANSLATIONS = {
       guess: "Best guess",
       sharpness: "Sharpness",
       stillness: "Stillness",
+      stillnessHint:
+        "True stillness measured across 3 consecutive frames (before, during, and after capture)",
       size: "Size",
       frontal: "Frontal",
       assignedToast: "Face assigned and recognition index updated.",
@@ -269,6 +277,9 @@ const TRANSLATIONS = {
       identifying: "Identifying…",
       latestPerson: "Latest person",
       latestFace: "Latest face",
+      liveSnapshot: "Live",
+      refreshSnapshot: "Refresh live snapshot",
+      offlineNoPreview: "Camera offline",
       noImage: "No capture",
       identifyNoResults: "No clear face detected during capture.",
       identifyResultsTitle: "Identification results",
@@ -300,6 +311,7 @@ const TRANSLATIONS = {
       minSharpness: "Min sharpness (Laplacian)",
       maxMotion: "Max motion (stillness)",
       maxYaw: "Max yaw",
+      maxPitch: "Max vertical tilt (pitch)",
       maxRoll: "Max roll",
       minDetScore: "Min detection score",
       bestShotWindow: "Best-shot window",
@@ -309,7 +321,7 @@ const TRANSLATIONS = {
       faces: "faces",
       qualityExplainerTitle: "How the stillness & quality gates work",
       qualityExplainerBody:
-        "During a short best-shot window, the engine tracks each face across frames and filters out blurry, small, off-angle, or moving shots. Only the sharpest, stillest frame is used for recognition or sent to the review queue.",
+        "During the best-shot window, the engine requires true 3-frame bracketed stillness (still before, during, and after the chosen frame), validates inner-face and eye-region sharpness, and filters out small, turned (yaw), tilted (roll), or looking-down/up (pitch) faces. Only the sharpest, truly still frame is used for recognition or sent to the review queue.",
       manageIntegration: "Configure cameras & thresholds in Home Assistant",
       manageIntegrationHint:
         "Add/edit cameras, FPS, occupancy hysteresis, and thresholds natively via the integration's Options Flow.",
@@ -355,6 +367,9 @@ function formatNumber(val, digits = 0) {
   return val.toFixed(digits);
 }
 
+const SIGNED_URL_CACHE_TTL_MS = 10 * 60 * 1000;
+const LIVE_SNAPSHOT_INTERVAL_MS = 10 * 1000;
+
 class HaVisionPanel extends HTMLElement {
   constructor() {
     super();
@@ -389,9 +404,13 @@ class HaVisionPanel extends HTMLElement {
     this._uploadingPersonId = null;
     this._capturingPersonId = null;
 
-    // Camera state
+    // Camera state & flicker-free image caches
     this._identifyingCameras = new Set();
     this._identifyResults = {};
+    this._imgUrlCache = new Map();
+    this._liveSnapshotBlobUrls = new Map();
+    this._refreshingSnapshots = new Set();
+    this._liveSnapshotTimer = null;
 
     // Feedback toast
     this._toast = null;
@@ -401,7 +420,11 @@ class HaVisionPanel extends HTMLElement {
     this._unsubscribe = null;
     this._subscribedEntryId = null;
     this._refreshTimer = null;
+    this._pendingEvents = new Set();
+    this._lastSettingsSignature = null;
     this._initialized = false;
+
+    this._onVisibilityChange = () => this._handleVisibilityChange();
   }
 
   set hass(hass) {
@@ -437,18 +460,24 @@ class HaVisionPanel extends HTMLElement {
   }
 
   connectedCallback() {
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
     this._render();
     if (this._hass && !this._initialized) {
       this._bootstrap();
     }
+    this._syncLiveSnapshotTimer();
   }
 
   disconnectedCallback() {
+    document.removeEventListener("visibilitychange", this._onVisibilityChange);
+    this._stopLiveSnapshotTimer();
+    this._revokeAllLiveSnapshotBlobUrls();
     this._cleanupSubscription();
     if (this._refreshTimer) {
       clearTimeout(this._refreshTimer);
       this._refreshTimer = null;
     }
+    this._pendingEvents.clear();
     if (this._toastTimer) {
       clearTimeout(this._toastTimer);
       this._toastTimer = null;
@@ -503,9 +532,246 @@ class HaVisionPanel extends HTMLElement {
     if (this._toastTimer) clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       this._toast = null;
-      this._render();
+      this._renderToast();
     }, 5500);
-    this._render();
+    this._renderToast();
+  }
+
+  _renderToast() {
+    const host = this.shadowRoot?.getElementById("toast-host");
+    if (!host) return;
+    if (!this._toast) {
+      host.innerHTML = "";
+      return;
+    }
+    host.innerHTML = `<div class="toast ${escapeHtml(
+      this._toast.kind
+    )}" role="status">${escapeHtml(this._toast.message)}</div>`;
+  }
+
+  // ---- Stable Image URL Cache & Flicker-Free Preloader ----
+
+  _getStableCameraUrl(cameraId, kind, ts, freshUrl) {
+    const cacheKey = `${cameraId}:${kind}`;
+    if (!freshUrl) {
+      this._imgUrlCache.delete(cacheKey);
+      return null;
+    }
+    const now = Date.now();
+    const cached = this._imgUrlCache.get(cacheKey);
+    if (cached && cached.ts === ts && now < cached.expiresAt) {
+      return cached.url;
+    }
+    this._imgUrlCache.set(cacheKey, {
+      ts,
+      url: freshUrl,
+      expiresAt: now + SIGNED_URL_CACHE_TTL_MS,
+    });
+    return freshUrl;
+  }
+
+  _revokeLiveSnapshotBlobUrl(cameraId) {
+    const prev = this._liveSnapshotBlobUrls.get(cameraId);
+    if (prev) {
+      URL.revokeObjectURL(prev);
+      this._liveSnapshotBlobUrls.delete(cameraId);
+    }
+  }
+
+  _revokeAllLiveSnapshotBlobUrls() {
+    for (const blobUrl of this._liveSnapshotBlobUrls.values()) {
+      URL.revokeObjectURL(blobUrl);
+    }
+    this._liveSnapshotBlobUrls.clear();
+  }
+
+  _findCameraCard(cameraId) {
+    const cards = this.shadowRoot?.querySelectorAll(".camera-card");
+    if (!cards) return null;
+    for (const card of cards) {
+      if (card.dataset.cameraId === cameraId) return card;
+    }
+    return null;
+  }
+
+  _syncImageSlot(slot, url, altText, emptyLabel) {
+    if (!slot) return;
+    if (!url) {
+      slot.dataset.loadSeq = String((Number(slot.dataset.loadSeq) || 0) + 1);
+      delete slot.dataset.currentUrl;
+      const existingPlaceholder = slot.querySelector(".img-placeholder");
+      if (!existingPlaceholder || slot.querySelector("img")) {
+        const ph = document.createElement("div");
+        ph.className = "img-placeholder";
+        ph.textContent = emptyLabel;
+        slot.replaceChildren(ph);
+      } else if (existingPlaceholder.textContent !== emptyLabel) {
+        existingPlaceholder.textContent = emptyLabel;
+      }
+      return;
+    }
+
+    if (slot.dataset.currentUrl === url && slot.querySelector("img")) {
+      return;
+    }
+
+    const seq = String((Number(slot.dataset.loadSeq) || 0) + 1);
+    slot.dataset.loadSeq = seq;
+    const pre = new Image();
+    pre.onload = () => {
+      if (!slot.isConnected || slot.dataset.loadSeq !== seq) return;
+      let img = slot.querySelector("img");
+      if (!img) {
+        img = document.createElement("img");
+        slot.replaceChildren(img);
+      }
+      img.alt = altText;
+      img.src = url;
+      slot.dataset.currentUrl = url;
+    };
+    pre.onerror = () => {
+      if (!slot.isConnected || slot.dataset.loadSeq !== seq) return;
+      if (!slot.querySelector("img")) {
+        const ph = document.createElement("div");
+        ph.className = "img-placeholder";
+        ph.textContent = emptyLabel;
+        slot.replaceChildren(ph);
+      }
+    };
+    pre.src = url;
+  }
+
+  _handleVisibilityChange() {
+    this._syncLiveSnapshotTimer();
+  }
+
+  _syncLiveSnapshotTimer() {
+    const shouldRun =
+      this.isConnected &&
+      this._activeTab === "cameras" &&
+      Boolean(this._entryId) &&
+      document.visibilityState === "visible";
+
+    if (!shouldRun) {
+      this._stopLiveSnapshotTimer();
+      return;
+    }
+    if (this._liveSnapshotTimer) return;
+    this._liveSnapshotTimer = setInterval(() => {
+      if (
+        !this.isConnected ||
+        this._activeTab !== "cameras" ||
+        document.visibilityState !== "visible"
+      ) {
+        this._stopLiveSnapshotTimer();
+        return;
+      }
+      this._refreshAllOnlineLiveSnapshots();
+    }, LIVE_SNAPSHOT_INTERVAL_MS);
+  }
+
+  _stopLiveSnapshotTimer() {
+    if (this._liveSnapshotTimer) {
+      clearInterval(this._liveSnapshotTimer);
+      this._liveSnapshotTimer = null;
+    }
+  }
+
+  _refreshAllOnlineLiveSnapshots() {
+    for (const cam of this._cameras) {
+      if (cam.status === "online" && cam.snapshot_url) {
+        this._refreshCameraLiveSnapshot(cam.id);
+      }
+    }
+  }
+
+  async _refreshCameraLiveSnapshot(cameraId) {
+    if (
+      !this.isConnected ||
+      this._activeTab !== "cameras" ||
+      !this._entryId ||
+      !this._hass
+    ) {
+      return;
+    }
+    if (this._refreshingSnapshots.has(cameraId)) return;
+
+    const cam = this._cameras.find((c) => c.id === cameraId);
+    if (!cam || !cam.snapshot_url) return;
+
+    const card = this._findCameraCard(cameraId);
+    const slot = card?.querySelector('[data-slot="snapshot"]');
+    if (!slot) return;
+
+    const refreshBtn = card.querySelector('[data-action="refresh-snapshot"]');
+    this._refreshingSnapshots.add(cameraId);
+    if (refreshBtn) {
+      refreshBtn.classList.add("spinning");
+      refreshBtn.disabled = true;
+    }
+
+    try {
+      let nextUrl = null;
+      let isBlob = false;
+      if (typeof this._hass.fetchWithAuth === "function") {
+        const path = `/api/ha_vision/image/${encodeURIComponent(
+          this._entryId
+        )}/camera_snapshot/${encodeURIComponent(cameraId)}?t=${Date.now()}`;
+        const resp = await this._hass.fetchWithAuth(path, { cache: "no-store" });
+        if (!resp.ok) return;
+        const blob = await resp.blob();
+        nextUrl = URL.createObjectURL(blob);
+        isBlob = true;
+      } else {
+        nextUrl = cam.snapshot_url;
+      }
+
+      const seq = String((Number(slot.dataset.loadSeq) || 0) + 1);
+      slot.dataset.loadSeq = seq;
+      await new Promise((resolve) => {
+        const pre = new Image();
+        pre.onload = () => {
+          if (
+            slot.isConnected &&
+            this._activeTab === "cameras" &&
+            slot.dataset.loadSeq === seq
+          ) {
+            let img = slot.querySelector("img");
+            if (!img) {
+              img = document.createElement("img");
+              img.alt = this._t.cameras.liveSnapshot;
+              slot.replaceChildren(img);
+            }
+            img.src = nextUrl;
+            slot.dataset.currentUrl = nextUrl;
+            if (isBlob) {
+              const prevBlob = this._liveSnapshotBlobUrls.get(cameraId);
+              if (prevBlob && prevBlob !== nextUrl) {
+                URL.revokeObjectURL(prevBlob);
+              }
+              this._liveSnapshotBlobUrls.set(cameraId, nextUrl);
+            }
+          } else if (isBlob) {
+            URL.revokeObjectURL(nextUrl);
+          }
+          resolve();
+        };
+        pre.onerror = () => {
+          if (isBlob) URL.revokeObjectURL(nextUrl);
+          resolve();
+        };
+        pre.src = nextUrl;
+      });
+    } catch {
+      // Transient live snapshot failure; keep currently displayed frame untouched.
+    } finally {
+      this._refreshingSnapshots.delete(cameraId);
+      if (refreshBtn && refreshBtn.isConnected) {
+        refreshBtn.classList.remove("spinning");
+        const latestCam = this._cameras.find((c) => c.id === cameraId);
+        refreshBtn.disabled = !latestCam?.snapshot_url;
+      }
+    }
   }
 
   async _bootstrap() {
@@ -531,13 +797,7 @@ class HaVisionPanel extends HTMLElement {
     this._render();
     try {
       const info = await this._hass.callWS({ type: "ha_vision/info" });
-      this._entryId = info.entry_id || null;
-      this._connected = Boolean(info.connected);
-      this._health = info.health || null;
-      this._settings = info.settings || null;
-      this._cameras = Array.isArray(info.cameras) ? info.cameras : [];
-      this._persons = Array.isArray(info.persons) ? info.persons : [];
-      this._haPersons = Array.isArray(info.ha_persons) ? info.ha_persons : [];
+      this._applyInfoPayload(info);
       if (this._entryId) {
         await this._loadFaces(false);
         await this._reloadExpandedSamples();
@@ -549,24 +809,43 @@ class HaVisionPanel extends HTMLElement {
     } finally {
       this._loading = false;
       this._render();
+      this._syncLiveSnapshotTimer();
     }
   }
 
-  async _refreshInfoOnly() {
-    if (!this._hass) return;
+  _applyInfoPayload(info) {
+    this._entryId = info.entry_id || this._entryId;
+    this._connected = Boolean(info.connected);
+    this._health = info.health || null;
+    this._settings = info.settings || null;
+    this._cameras = Array.isArray(info.cameras) ? info.cameras : [];
+    this._persons = Array.isArray(info.persons) ? info.persons : [];
+    this._haPersons = Array.isArray(info.ha_persons) ? info.ha_persons : [];
+  }
+
+  async _fetchInfo() {
+    if (!this._hass) return false;
     try {
       const info = await this._callWS({ type: "ha_vision/info" });
-      this._entryId = info.entry_id || this._entryId;
-      this._connected = Boolean(info.connected);
-      this._health = info.health || null;
-      this._settings = info.settings || null;
-      this._cameras = Array.isArray(info.cameras) ? info.cameras : [];
-      this._persons = Array.isArray(info.persons) ? info.persons : [];
-      this._haPersons = Array.isArray(info.ha_persons) ? info.ha_persons : [];
-      this._render();
+      this._applyInfoPayload(info);
+      return true;
     } catch {
       // Transient refresh error; keep current UI state.
+      return false;
     }
+  }
+
+  async _refreshInfoOnly({ patchIfCameras = false } = {}) {
+    const ok = await this._fetchInfo();
+    if (!ok) return;
+    if (patchIfCameras && this._activeTab === "cameras") {
+      this._patchHeaderAndTabsDom();
+      this._patchCamerasDom();
+      this._syncLiveSnapshotTimer();
+      return;
+    }
+    this._render();
+    this._syncLiveSnapshotTimer();
   }
 
   async _loadFaces(renderAfter = true) {
@@ -645,19 +924,311 @@ class HaVisionPanel extends HTMLElement {
     const kind = event?.event;
     if (kind === "connection_changed" && typeof event.connected === "boolean") {
       this._connected = event.connected;
+      this._patchHeaderAndTabsDom();
+    }
+    if (kind) {
+      this._pendingEvents.add(kind);
     }
     if (this._refreshTimer) clearTimeout(this._refreshTimer);
     this._refreshTimer = setTimeout(async () => {
       this._refreshTimer = null;
-      await this._refreshInfoOnly();
-      if (kind === "faces_changed" || this._activeTab === "review") {
-        await this._loadFaces(true);
+      const events = new Set(this._pendingEvents);
+      this._pendingEvents.clear();
+
+      let infoFetched = false;
+      if (
+        events.has("camera_state") ||
+        events.has("connection_changed") ||
+        events.has("persons_changed")
+      ) {
+        infoFetched = await this._fetchInfo();
       }
-      if (kind === "persons_changed" && this._expandedPeople.size > 0) {
-        await this._reloadExpandedSamples();
+
+      if (events.has("faces_changed")) {
+        await this._loadFaces(false);
+      }
+
+      this._patchHeaderAndTabsDom();
+
+      if (events.has("camera_state") || events.has("connection_changed")) {
+        if (this._activeTab === "cameras" && infoFetched) {
+          this._patchCamerasDom();
+          this._syncLiveSnapshotTimer();
+        } else if (this._activeTab === "settings" && infoFetched) {
+          const sig = this._computeSettingsSignature();
+          if (sig !== this._lastSettingsSignature) {
+            this._render();
+          }
+        }
+      }
+
+      if (events.has("persons_changed") && infoFetched) {
+        if (this._activeTab === "people") {
+          if (this._expandedPeople.size > 0) {
+            await this._reloadExpandedSamples();
+          }
+          this._render();
+        } else if (this._activeTab === "review") {
+          this._render();
+        }
+      } else if (events.has("faces_changed") && this._activeTab === "review") {
         this._render();
       }
     }, 350);
+  }
+
+  _computeSettingsSignature() {
+    return JSON.stringify({
+      connected: this._connected,
+      health: this._health,
+      settings: this._settings,
+      cameras: this._cameras.length,
+      persons: this._persons.length,
+    });
+  }
+
+  _patchHeaderAndTabsDom() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    const t = this._t;
+
+    const connPill = root.querySelector(".conn-pill");
+    if (connPill) {
+      connPill.classList.toggle("ok", this._connected);
+      const labelEl = connPill.querySelector('[data-role="conn-label"]');
+      const nextText = this._connected ? t.connected : t.disconnected;
+      if (labelEl && labelEl.textContent !== nextText) {
+        labelEl.textContent = nextText;
+      }
+    }
+
+    const badgeByTab = {
+      review: this._facesTotal > 0 ? this._facesTotal : null,
+      people: this._persons.length || null,
+      cameras: this._cameras.length || null,
+      settings: null,
+    };
+    root.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {
+      const val = badgeByTab[btn.dataset.tab] ?? null;
+      let countEl = btn.querySelector(".tab-count");
+      if (val === null) {
+        if (countEl) countEl.remove();
+      } else {
+        if (!countEl) {
+          countEl = document.createElement("span");
+          countEl.className = "tab-count";
+          btn.appendChild(countEl);
+        }
+        const text = String(val);
+        if (countEl.textContent !== text) {
+          countEl.textContent = text;
+        }
+      }
+    });
+  }
+
+  _buildIdentifyResultHtml(camId) {
+    const t = this._t.cameras;
+    const idResult = this._identifyResults[camId];
+    if (!idResult) return "";
+    if (idResult.results.length === 0) {
+      return `<div class="identify-box muted">${escapeHtml(
+        t.identifyNoResults
+      )}</div>`;
+    }
+    const rows = idResult.results
+      .map(
+        (r) => `
+          <div class="identify-row">
+            <strong>${escapeHtml(
+              r.known && r.person ? r.person : this._t.review.unknown
+            )}</strong>
+            <span class="badge ${
+              r.known ? "badge-success" : "badge-neutral"
+            }">${escapeHtml(formatPercent(r.confidence))}</span>
+            ${
+              typeof r.quality?.score === "number"
+                ? `<span class="muted">Q: ${escapeHtml(
+                    formatPercent(r.quality.score)
+                  )}</span>`
+                : ""
+            }
+          </div>
+        `
+      )
+      .join("");
+    return `
+      <div class="identify-box">
+        <div class="identify-title">${escapeHtml(t.identifyResultsTitle)}</div>
+        ${rows}
+      </div>
+    `;
+  }
+
+  _patchCamerasDom() {
+    if (this._activeTab !== "cameras") return;
+    const root = this.shadowRoot;
+    if (!root) return;
+
+    const grid = root.querySelector(".cameras-grid");
+    if (!grid) {
+      if (this._cameras.length > 0) this._render();
+      return;
+    }
+
+    const existingCards = Array.from(grid.querySelectorAll(".camera-card"));
+    const existingIds = existingCards.map((el) => el.dataset.cameraId);
+    const nextIds = this._cameras.map((c) => c.id);
+
+    if (
+      existingIds.length !== nextIds.length ||
+      existingIds.some((id, idx) => id !== nextIds[idx])
+    ) {
+      this._render();
+      return;
+    }
+
+    const t = this._t.cameras;
+    const heading = root.querySelector('[data-role="cameras-heading"]');
+    if (heading) {
+      const nextHeading = `${t.heading} (${this._cameras.length})`;
+      if (heading.textContent !== nextHeading) {
+        heading.textContent = nextHeading;
+      }
+    }
+
+    for (let i = 0; i < this._cameras.length; i += 1) {
+      const cam = this._cameras[i];
+      const card = existingCards[i];
+      const statusKey = cam.status || "unknown";
+      const statusLabel = t.status[statusKey] || statusKey;
+      const identifying = this._identifyingCameras.has(cam.id);
+
+      const nameEl = card.querySelector('[data-role="camera-name"]');
+      if (nameEl && nameEl.textContent !== cam.name) {
+        nameEl.textContent = cam.name;
+      }
+
+      const statusEl = card.querySelector('[data-role="camera-status"]');
+      if (statusEl) {
+        const nextClass = `badge status-${statusKey}`;
+        if (statusEl.className !== nextClass) statusEl.className = nextClass;
+        if (statusEl.textContent !== statusLabel) statusEl.textContent = statusLabel;
+      }
+
+      const occEl = card.querySelector('[data-role="camera-occupancy"]');
+      if (occEl) {
+        const nextClass = `badge ${cam.occupancy ? "badge-warning" : "badge-neutral"}`;
+        const nextText = cam.occupancy ? t.occupied : t.clear;
+        if (occEl.className !== nextClass) occEl.className = nextClass;
+        if (occEl.textContent !== nextText) occEl.textContent = nextText;
+      }
+
+      const countEl = card.querySelector('[data-role="camera-count"]');
+      if (countEl) {
+        const nextText = this._formatTemplate(t.peopleCount, {
+          count: cam.person_count ?? 0,
+        });
+        if (countEl.textContent !== nextText) countEl.textContent = nextText;
+      }
+
+      const toggleEl = card.querySelector(".camera-toggle");
+      const nextChecked = cam.enabled !== false;
+      if (toggleEl && toggleEl.checked !== nextChecked) {
+        toggleEl.checked = nextChecked;
+      }
+
+      const errEl = card.querySelector('[data-role="camera-error"]');
+      if (errEl) {
+        if (cam.error) {
+          errEl.hidden = false;
+          if (errEl.textContent !== cam.error) errEl.textContent = cam.error;
+        } else {
+          errEl.hidden = true;
+          errEl.textContent = "";
+        }
+      }
+
+      const lastFaceEl = card.querySelector('[data-role="camera-last-face"]');
+      if (lastFaceEl) {
+        const lastFace = cam.last_face;
+        const lastFaceText = lastFace
+          ? `${lastFace.person || this._t.review.unknown} (${formatPercent(
+              lastFace.confidence
+            )})`
+          : t.noneYet;
+        if (lastFaceEl.textContent !== lastFaceText) {
+          lastFaceEl.textContent = lastFaceText;
+        }
+      }
+
+      // Live snapshot slot: keep current live image untouched while online; only load when coming online or clear when offline
+      const snapshotSlot = card.querySelector('[data-slot="snapshot"]');
+      const liveDot = card.querySelector(".live-dot");
+      if (liveDot) {
+        liveDot.classList.toggle("online", Boolean(cam.snapshot_url));
+      }
+      const refreshBtn = card.querySelector('[data-action="refresh-snapshot"]');
+      if (refreshBtn && !this._refreshingSnapshots.has(cam.id)) {
+        refreshBtn.disabled = !cam.snapshot_url;
+      }
+      if (snapshotSlot) {
+        if (!cam.snapshot_url) {
+          this._revokeLiveSnapshotBlobUrl(cam.id);
+          this._syncImageSlot(
+            snapshotSlot,
+            null,
+            t.liveSnapshot,
+            t.offlineNoPreview
+          );
+        } else if (!snapshotSlot.dataset.currentUrl) {
+          this._syncImageSlot(
+            snapshotSlot,
+            cam.snapshot_url,
+            t.liveSnapshot,
+            t.offlineNoPreview
+          );
+        }
+      }
+
+      // Last person slot (cached by capture timestamp, zero-404 when null)
+      const personSlot = card.querySelector('[data-slot="person"]');
+      const personUrl = this._getStableCameraUrl(
+        cam.id,
+        "person",
+        cam.last_person_ts ?? null,
+        cam.last_person_url || null
+      );
+      this._syncImageSlot(personSlot, personUrl, t.latestPerson, t.noImage);
+
+      // Last face slot (cached by capture timestamp, zero-404 when null)
+      const faceSlot = card.querySelector('[data-slot="face"]');
+      const faceTs = cam.last_face_ts ?? cam.last_face?.ts ?? null;
+      const faceUrl = this._getStableCameraUrl(
+        cam.id,
+        "face",
+        faceTs,
+        cam.last_face_url || null
+      );
+      this._syncImageSlot(faceSlot, faceUrl, t.latestFace, t.noImage);
+
+      // Identify button & results
+      const idBtn = card.querySelector('[data-action="identify-camera"]');
+      if (idBtn) {
+        idBtn.disabled = identifying;
+        const btnLabel = identifying ? t.identifying : t.whoIsThere;
+        if (idBtn.textContent !== btnLabel) idBtn.textContent = btnLabel;
+      }
+
+      const idResultsHost = card.querySelector('[data-role="identify-results"]');
+      if (idResultsHost) {
+        const resTs = String(this._identifyResults[cam.id]?.ts || "");
+        if (idResultsHost.dataset.resultTs !== resTs) {
+          idResultsHost.dataset.resultTs = resTs;
+          idResultsHost.innerHTML = this._buildIdentifyResultHtml(cam.id);
+        }
+      }
+    }
   }
 
   _cameraName(cameraId) {
@@ -886,16 +1457,24 @@ class HaVisionPanel extends HTMLElement {
         enabled,
       });
       this._showToast(this._t.cameras.toggleSuccess, "info");
-      await this._refreshInfoOnly();
+      await this._refreshInfoOnly({ patchIfCameras: true });
     } catch (err) {
       this._showToast(this._errorMessage(err), "error");
-      this._render();
+      if (this._activeTab === "cameras") {
+        this._patchCamerasDom();
+      } else {
+        this._render();
+      }
     }
   }
 
   async _identifyCamera(cameraId) {
     this._identifyingCameras.add(cameraId);
-    this._render();
+    if (this._activeTab === "cameras") {
+      this._patchCamerasDom();
+    } else {
+      this._render();
+    }
     try {
       const res = await this._callWS({
         type: "ha_vision/cameras/identify",
@@ -910,7 +1489,11 @@ class HaVisionPanel extends HTMLElement {
       this._showToast(this._errorMessage(err), "error");
     } finally {
       this._identifyingCameras.delete(cameraId);
-      this._render();
+      if (this._activeTab === "cameras") {
+        this._patchCamerasDom();
+      } else {
+        this._render();
+      }
     }
   }
 
@@ -929,7 +1512,9 @@ class HaVisionPanel extends HTMLElement {
     if (typeof quality.motion === "number") {
       const stillnessPct = Math.max(0, Math.min(100, Math.round((1 - quality.motion) * 100)));
       parts.push(
-        `<span class="chip">${escapeHtml(this._t.review.stillness)}: ${escapeHtml(
+        `<span class="chip" title="${escapeHtml(
+          this._t.review.stillnessHint
+        )}">${escapeHtml(this._t.review.stillness)}: ${escapeHtml(
           `${stillnessPct}%`
         )}</span>`
       );
@@ -1323,57 +1908,40 @@ class HaVisionPanel extends HTMLElement {
             )})`
           : t.noneYet;
 
-        let idResultHtml = "";
-        if (idResult) {
-          if (idResult.results.length === 0) {
-            idResultHtml = `<div class="identify-box muted">${escapeHtml(
-              t.identifyNoResults
-            )}</div>`;
-          } else {
-            const rows = idResult.results
-              .map(
-                (r) => `
-                  <div class="identify-row">
-                    <strong>${escapeHtml(
-                      r.known && r.person ? r.person : this._t.review.unknown
-                    )}</strong>
-                    <span class="badge ${
-                      r.known ? "badge-success" : "badge-neutral"
-                    }">${escapeHtml(formatPercent(r.confidence))}</span>
-                    ${
-                      typeof r.quality?.score === "number"
-                        ? `<span class="muted">Q: ${escapeHtml(
-                            formatPercent(r.quality.score)
-                          )}</span>`
-                        : ""
-                    }
-                  </div>
-                `
-              )
-              .join("");
-            idResultHtml = `
-              <div class="identify-box">
-                <div class="identify-title">${escapeHtml(t.identifyResultsTitle)}</div>
-                ${rows}
-              </div>
-            `;
-          }
-        }
+        const liveUrl =
+          this._liveSnapshotBlobUrls.get(cam.id) || cam.snapshot_url || null;
+        const personUrl = this._getStableCameraUrl(
+          cam.id,
+          "person",
+          cam.last_person_ts ?? null,
+          cam.last_person_url || null
+        );
+        const faceTs = cam.last_face_ts ?? cam.last_face?.ts ?? null;
+        const faceUrl = this._getStableCameraUrl(
+          cam.id,
+          "face",
+          faceTs,
+          cam.last_face_url || null
+        );
+
+        const idResultHtml = this._buildIdentifyResultHtml(cam.id);
 
         return `
           <article class="card camera-card" data-camera-id="${escapeHtml(cam.id)}">
             <div class="card-body">
               <div class="camera-header">
                 <div>
-                  <h3>${escapeHtml(cam.name)}</h3>
+                  <h3 data-role="camera-name">${escapeHtml(cam.name)}</h3>
                   <div class="chips">
-                    <span class="badge status-${escapeHtml(statusKey)}">${escapeHtml(
-          statusLabel
-        )}</span>
+                    <span class="badge status-${escapeHtml(
+                      statusKey
+                    )}" data-role="camera-status">${escapeHtml(statusLabel)}</span>
                     <span class="badge ${
                       cam.occupancy ? "badge-warning" : "badge-neutral"
-                    }">${escapeHtml(cam.occupancy ? t.occupied : t.clear)}</span>
-                    <span class="chip">${escapeHtml(
+                    }" data-role="camera-occupancy">${escapeHtml(
+          cam.occupancy ? t.occupied : t.clear
+        )}</span>
+                    <span class="chip" data-role="camera-count">${escapeHtml(
                       this._formatTemplate(t.peopleCount, {
                         count: cam.person_count ?? 0,
                       })
@@ -1388,38 +1956,77 @@ class HaVisionPanel extends HTMLElement {
                 </label>
               </div>
 
-              ${
-                cam.error
-                  ? `<div class="error-inline">${escapeHtml(cam.error)}</div>`
-                  : ""
-              }
+              <div class="error-inline" data-role="camera-error" ${
+                cam.error ? "" : "hidden"
+              }>${escapeHtml(cam.error || "")}</div>
 
-              <div class="meta-row">
-                <span class="muted">${escapeHtml(t.lastFace)}:</span>
-                <strong>${escapeHtml(lastFaceText)}</strong>
-              </div>
+              <figure class="preview-box preview-live">
+                <div class="live-caption-row">
+                  <figcaption class="live-caption">
+                    <span class="live-dot ${cam.snapshot_url ? "online" : ""}"></span>
+                    ${escapeHtml(t.liveSnapshot)}
+                  </figcaption>
+                  <button
+                    type="button"
+                    class="btn-icon"
+                    data-action="refresh-snapshot"
+                    data-camera-id="${escapeHtml(cam.id)}"
+                    title="${escapeHtml(t.refreshSnapshot)}"
+                    aria-label="${escapeHtml(t.refreshSnapshot)}"
+                    ${cam.snapshot_url ? "" : "disabled"}
+                  >&#8635;</button>
+                </div>
+                <div class="preview-media" data-slot="snapshot" ${
+                  liveUrl ? `data-current-url="${escapeHtml(liveUrl)}"` : ""
+                }>
+                  ${
+                    liveUrl
+                      ? `<img src="${escapeHtml(liveUrl)}" alt="${escapeHtml(
+                          t.liveSnapshot
+                        )}" />`
+                      : `<div class="img-placeholder">${escapeHtml(
+                          t.offlineNoPreview
+                        )}</div>`
+                  }
+                </div>
+              </figure>
 
               <div class="camera-previews">
                 <figure class="preview-box">
                   <figcaption>${escapeHtml(t.latestPerson)}</figcaption>
-                  ${
-                    cam.last_person_url
-                      ? `<img src="${escapeHtml(
-                          cam.last_person_url
-                        )}" alt="${escapeHtml(t.latestPerson)}" loading="lazy" />`
-                      : `<div class="img-placeholder">${escapeHtml(t.noImage)}</div>`
-                  }
+                  <div class="preview-media" data-slot="person" ${
+                    personUrl ? `data-current-url="${escapeHtml(personUrl)}"` : ""
+                  }>
+                    ${
+                      personUrl
+                        ? `<img src="${escapeHtml(personUrl)}" alt="${escapeHtml(
+                            t.latestPerson
+                          )}" loading="lazy" />`
+                        : `<div class="img-placeholder">${escapeHtml(t.noImage)}</div>`
+                    }
+                  </div>
                 </figure>
                 <figure class="preview-box preview-face">
                   <figcaption>${escapeHtml(t.latestFace)}</figcaption>
-                  ${
-                    cam.last_face_url
-                      ? `<img src="${escapeHtml(
-                          cam.last_face_url
-                        )}" alt="${escapeHtml(t.latestFace)}" loading="lazy" />`
-                      : `<div class="img-placeholder">${escapeHtml(t.noImage)}</div>`
-                  }
+                  <div class="preview-media" data-slot="face" ${
+                    faceUrl ? `data-current-url="${escapeHtml(faceUrl)}"` : ""
+                  }>
+                    ${
+                      faceUrl
+                        ? `<img src="${escapeHtml(faceUrl)}" alt="${escapeHtml(
+                            t.latestFace
+                          )}" loading="lazy" />`
+                        : `<div class="img-placeholder">${escapeHtml(t.noImage)}</div>`
+                    }
+                  </div>
                 </figure>
+              </div>
+
+              <div class="meta-row">
+                <span class="muted">${escapeHtml(t.lastFace)}:</span>
+                <strong data-role="camera-last-face">${escapeHtml(
+                  lastFaceText
+                )}</strong>
               </div>
 
               <div class="camera-actions">
@@ -1430,7 +2037,9 @@ class HaVisionPanel extends HTMLElement {
         )}</button>
               </div>
 
-              ${idResultHtml}
+              <div data-role="identify-results" data-result-ts="${escapeHtml(
+                String(idResult?.ts || "")
+              )}">${idResultHtml}</div>
             </div>
           </article>
         `;
@@ -1440,7 +2049,9 @@ class HaVisionPanel extends HTMLElement {
     return `
       <section class="section">
         <div class="section-header">
-          <h2>${escapeHtml(t.heading)} (${this._cameras.length})</h2>
+          <h2 data-role="cameras-heading">${escapeHtml(t.heading)} (${
+      this._cameras.length
+    })</h2>
         </div>
         ${
           this._cameras.length
@@ -1452,6 +2063,7 @@ class HaVisionPanel extends HTMLElement {
   }
 
   _renderSettingsTab() {
+    this._lastSettingsSignature = this._computeSettingsSignature();
     const t = this._t.settings;
     const h = this._health || {};
     const s = this._settings || {};
@@ -1501,6 +2113,7 @@ class HaVisionPanel extends HTMLElement {
               ${kv(t.minSharpness, formatNumber(s.min_sharpness, 1))}
               ${kv(t.maxMotion, formatNumber(s.max_motion, 2))}
               ${kv(t.maxYaw, formatNumber(s.max_yaw, 2))}
+              ${kv(t.maxPitch, formatNumber(s.max_pitch, 2))}
               ${kv(
                 t.maxRoll,
                 typeof s.max_roll_deg === "number" ? `${s.max_roll_deg}°` : "—"
@@ -1990,6 +2603,63 @@ class HaVisionPanel extends HTMLElement {
           flex-wrap: wrap;
         }
 
+        .preview-live {
+          gap: 6px;
+        }
+        .live-caption-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .live-caption {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          font-weight: 500;
+        }
+        .live-dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: var(--secondary-text-color, #9e9e9e);
+        }
+        .live-dot.online {
+          background: var(--success-color, #43a047);
+        }
+        .btn-icon {
+          background: transparent;
+          border: 1px solid var(--divider-color, rgba(0, 0, 0, 0.16));
+          color: var(--secondary-text-color, #727272);
+          border-radius: 6px;
+          width: 26px;
+          height: 26px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          font-size: 0.9rem;
+          line-height: 1;
+          padding: 0;
+        }
+        .btn-icon:hover:not(:disabled) {
+          color: var(--primary-color, #03a9f4);
+          border-color: var(--primary-color, #03a9f4);
+        }
+        .btn-icon:disabled { opacity: 0.4; cursor: not-allowed; }
+        .btn-icon.spinning { animation: ha-vision-spin 0.8s linear infinite; }
+        @keyframes ha-vision-spin {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
+        }
+        .preview-media {
+          width: 100%;
+          display: block;
+        }
+        .preview-live .preview-media img,
+        .preview-live .preview-media .img-placeholder {
+          aspect-ratio: 16 / 9;
+        }
         .camera-previews {
           display: grid;
           grid-template-columns: 2fr 1fr;
@@ -2010,6 +2680,7 @@ class HaVisionPanel extends HTMLElement {
           aspect-ratio: 16 / 10;
           object-fit: cover;
           border-radius: 8px;
+          display: block;
           background: var(--secondary-background-color, rgba(127, 127, 127, 0.12));
         }
         .preview-face img, .preview-face .img-placeholder {
@@ -2110,7 +2781,9 @@ class HaVisionPanel extends HTMLElement {
         <div class="topbar-right">
           <span class="conn-pill ${this._connected ? "ok" : ""}">
             <span class="conn-dot"></span>
-            ${escapeHtml(this._connected ? t.connected : t.disconnected)}
+            <span data-role="conn-label">${escapeHtml(
+              this._connected ? t.connected : t.disconnected
+            )}</span>
           </span>
           <button type="button" class="menu-btn" data-action="refresh" title="${escapeHtml(
             t.refresh
@@ -2144,13 +2817,13 @@ class HaVisionPanel extends HTMLElement {
 
       <main>${contentHtml}</main>
 
-      ${
+      <div id="toast-host">${
         this._toast
           ? `<div class="toast ${escapeHtml(this._toast.kind)}" role="status">${escapeHtml(
               this._toast.message
             )}</div>`
           : ""
-      }
+      }</div>
     `;
 
     this._bindEvents();
@@ -2162,9 +2835,16 @@ class HaVisionPanel extends HTMLElement {
     // Image load fallback (replace broken/404 preview images cleanly)
     root.querySelectorAll("img").forEach((img) => {
       img.addEventListener("error", () => {
+        const slot = img.closest("[data-slot]");
+        if (slot) {
+          delete slot.dataset.currentUrl;
+        }
         const placeholder = document.createElement("div");
         placeholder.className = "img-placeholder";
-        placeholder.textContent = this._t.cameras.noImage;
+        placeholder.textContent =
+          slot?.dataset.slot === "snapshot"
+            ? this._t.cameras.offlineNoPreview
+            : this._t.cameras.noImage;
         img.replaceWith(placeholder);
       });
     });
@@ -2185,13 +2865,26 @@ class HaVisionPanel extends HTMLElement {
           return;
         }
         if (action === "switch-tab") {
-          this._activeTab = el.dataset.tab;
+          const prevTab = this._activeTab;
+          const nextTab = el.dataset.tab;
+          this._activeTab = nextTab;
+          if (prevTab === "cameras" && nextTab !== "cameras") {
+            this._stopLiveSnapshotTimer();
+            this._revokeAllLiveSnapshotBlobUrls();
+          }
           this._render();
+          this._syncLiveSnapshotTimer();
           if (this._activeTab === "review") {
             await this._loadFaces(true);
+          } else if (this._activeTab === "cameras") {
+            await this._refreshInfoOnly({ patchIfCameras: true });
           } else {
             await this._refreshInfoOnly();
           }
+          return;
+        }
+        if (action === "refresh-snapshot") {
+          await this._refreshCameraLiveSnapshot(el.dataset.cameraId);
           return;
         }
         if (action === "open-integration") {

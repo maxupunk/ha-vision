@@ -47,6 +47,7 @@ from .const import (
     CONF_HEARTBEAT_S,
     CONF_HWACCEL,
     CONF_MAX_MOTION,
+    CONF_MAX_PITCH,
     CONF_MAX_REVIEW_FACES,
     CONF_MAX_ROLL_DEG,
     CONF_MAX_YAW,
@@ -431,6 +432,11 @@ class HaVisionOptionsFlow(OptionsFlow):
                         min=0.1, max=0.8, step=0.05, mode=NumberSelectorMode.SLIDER
                     )
                 ),
+                vol.Required(CONF_MAX_PITCH, default=current.max_pitch): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0.05, max=0.50, step=0.02, mode=NumberSelectorMode.SLIDER
+                    )
+                ),
                 vol.Required(CONF_MAX_ROLL_DEG, default=current.max_roll_deg): NumberSelector(
                     NumberSelectorConfig(
                         min=5.0,
@@ -442,7 +448,7 @@ class HaVisionOptionsFlow(OptionsFlow):
                 ),
                 vol.Required(CONF_MIN_DET_SCORE, default=current.min_det_score): NumberSelector(
                     NumberSelectorConfig(
-                        min=0.2, max=0.95, step=0.05, mode=NumberSelectorMode.SLIDER
+                        min=0.2, max=0.95, step=0.01, mode=NumberSelectorMode.SLIDER
                     )
                 ),
                 vol.Required(

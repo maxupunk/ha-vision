@@ -141,6 +141,8 @@ def _setup_entry_and_ws(hass: HomeAssistant) -> tuple[MockConfigEntry, MagicMock
         person_count=1,
         status="online",
         enabled=True,
+        last_person_ts=1700000010.0,
+        last_face_ts=1700000000.0,
         last_face=LastFace(
             person_id="p-1",
             person="Maxuel",
@@ -178,11 +180,82 @@ async def test_ws_info_and_ha_persons(
     assert cam["id"] == "laboratorio"
     assert cam["name"] == "Laboratório"
     assert cam["occupancy"] is True
+    assert cam["last_person_ts"] == 1700000010.0
+    assert cam["last_face_ts"] == 1700000000.0
     assert "authSig=" in cam["last_person_url"]
     assert "authSig=" in cam["last_face_url"]
+    assert (
+        f"/api/ha_vision/image/{entry.entry_id}/camera_snapshot/laboratorio"
+        in cam["snapshot_url"]
+    )
+    assert "authSig=" in cam["snapshot_url"]
     assert len(result["persons"]) == 1
     assert result["persons"][0]["name"] == "Maxuel"
     assert [p["entity_id"] for p in result["ha_persons"]] == ["person.debora", "person.maxuel"]
+
+
+async def test_ws_serialize_camera_null_urls_without_captures_and_offline_snapshot(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+) -> None:
+    """Empty cameras omit person/face URLs (no 404s); snapshot_url is only set when online."""
+    entry, _, hub = _setup_entry_and_ws(hass)
+    hub.cameras["cozinha"] = CameraState(
+        camera_id="cozinha",
+        status="online",
+        enabled=True,
+        last_person_ts=None,
+        last_face_ts=None,
+        last_face=None,
+    )
+    hub.cameras["fachada"] = CameraState(
+        camera_id="fachada",
+        status="offline",
+        enabled=True,
+        last_person_ts=None,
+        last_face_ts=None,
+        last_face=None,
+    )
+    hub.cameras["recepcao"] = CameraState(
+        camera_id="recepcao",
+        status="online",
+        enabled=True,
+        last_person_ts=None,
+        last_face_ts=1700000500.0,
+        last_face=None,
+    )
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "ha_vision/info"})
+    resp = await ws.receive_json()
+    assert resp["success"] is True
+
+    by_id = {cam["id"]: cam for cam in resp["result"]["cameras"]}
+
+    # Online camera with no captures yet -> snapshot_url present, person/face URLs None
+    cozinha = by_id["cozinha"]
+    assert cozinha["last_person_url"] is None
+    assert cozinha["last_face_url"] is None
+    assert cozinha["last_person_ts"] is None
+    assert cozinha["last_face_ts"] is None
+    assert (
+        f"/api/ha_vision/image/{entry.entry_id}/camera_snapshot/cozinha"
+        in cozinha["snapshot_url"]
+    )
+    assert "authSig=" in cozinha["snapshot_url"]
+
+    # Offline camera -> snapshot_url, last_person_url, last_face_url all None
+    fachada = by_id["fachada"]
+    assert fachada["snapshot_url"] is None
+    assert fachada["last_person_url"] is None
+    assert fachada["last_face_url"] is None
+
+    # Camera with last_face_ts populated (e.g. via identify) -> last_face_url signed
+    recepcao = by_id["recepcao"]
+    assert recepcao["last_person_url"] is None
+    assert recepcao["last_face_ts"] == 1700000500.0
+    assert "authSig=" in recepcao["last_face_url"]
+    assert "authSig=" in recepcao["snapshot_url"]
 
 
 async def test_ws_persons_and_samples_crud(

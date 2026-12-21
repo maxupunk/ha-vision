@@ -241,10 +241,10 @@ class EngineClient:
     async def get_camera_image(
         self,
         camera_id: str,
-        kind: Literal["person", "face"],
+        kind: Literal["person", "face", "snapshot"],
     ) -> bytes | None:
-        """Fetch latest person snapshot or face crop JPEG for a camera."""
-        if kind not in ("person", "face"):
+        """Fetch latest person snapshot, face crop, or live snapshot JPEG for a camera."""
+        if kind not in ("person", "face", "snapshot"):
             raise ValueError(f"Unsupported camera image kind: {kind}")
         safe_id = quote(camera_id, safe="")
         return await self._request_bytes(f"/api/cameras/{safe_id}/latest/{kind}.jpg")

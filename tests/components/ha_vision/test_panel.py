@@ -36,6 +36,7 @@ async def test_async_setup_panel_registers_panel_and_static_assets(
     assert panel.require_admin is True
     custom_cfg = panel.config["_panel_custom"]
     assert custom_cfg["name"] == PANEL_WEBCOMPONENT_NAME
+    assert VERSION == "0.2.0"
     assert custom_cfg["module_url"] == f"{STATIC_URL_PATH}/ha-vision-panel.js?v={VERSION}"
 
     # Verify static JS module is served by Home Assistant HTTP server
@@ -44,6 +45,8 @@ async def test_async_setup_panel_registers_panel_and_static_assets(
     assert resp.status == 200
     body = await resp.text()
     assert "HaVisionPanel" in body
+    assert "_patchCamerasDom" in body
+    assert "_imgUrlCache" in body
     assert 'customElements.define("ha-vision-panel"' in body
 
 

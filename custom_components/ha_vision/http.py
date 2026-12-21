@@ -20,7 +20,7 @@ IMAGE_PROXY_URL = "/api/ha_vision/image/{entry_id}/{kind}/{item_id}"
 SAMPLE_UPLOAD_URL = "/api/ha_vision/upload/{entry_id}/{person_id}"
 
 VALID_IMAGE_KINDS: frozenset[str] = frozenset(
-    {"face", "sample", "snapshot", "camera_person", "camera_face"}
+    {"face", "sample", "snapshot", "camera_person", "camera_face", "camera_snapshot"}
 )
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 _SIGNED_URL_TTL = timedelta(minutes=15)
@@ -80,6 +80,8 @@ class HaVisionImageView(HomeAssistantView):
                 data = await client.get_camera_image(item_id, "person")
             elif kind == "camera_face":
                 data = await client.get_camera_image(item_id, "face")
+            elif kind == "camera_snapshot":
+                data = await client.get_camera_image(item_id, "snapshot")
             else:
                 stored_kind = cast(Literal["face", "sample", "snapshot"], kind)
                 data = await client.get_image(stored_kind, item_id)
@@ -97,10 +99,11 @@ class HaVisionImageView(HomeAssistantView):
                 text="Image not found",
             )
 
+        cache_control = "no-store" if kind == "camera_snapshot" else "private, max-age=60"
         return web.Response(
             body=data,
             content_type="image/jpeg",
-            headers={"Cache-Control": "private, max-age=60"},
+            headers={"Cache-Control": cache_control},
         )
 
 

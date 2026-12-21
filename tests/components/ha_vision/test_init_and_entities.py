@@ -94,11 +94,15 @@ async def test_entities_naming_ws_events_controls_and_dynamic_persons(hass: Home
                     "status": "online",
                     "error": None,
                     "last_face": None,
+                    "last_person_ts": None,
+                    "last_face_ts": None,
                 }
             },
         }
     )
     await hass.async_block_till_done()
+    assert entry.runtime_data.hub.cameras["laboratorio"].last_person_ts is None
+    assert entry.runtime_data.hub.cameras["laboratorio"].last_face_ts is None
 
     # Check exact compatible entity IDs
     assert hass.states.get("binary_sensor.laboratorio_person_occupancy") is not None
@@ -167,6 +171,8 @@ async def test_entities_naming_ws_events_controls_and_dynamic_persons(hass: Home
     assert face_events[0].data["known"] is True
 
     # Image entities updated timestamps and fetch JPEG bytes
+    assert entry.runtime_data.hub.cameras["laboratorio"].last_person_ts == 1700000101.0
+    assert entry.runtime_data.hub.cameras["laboratorio"].last_face_ts == 1700000102.0
     assert hass.states.get("image.laboratorio_last_person").state != "unknown"
     assert hass.states.get("image.laboratorio_last_face").state != "unknown"
 

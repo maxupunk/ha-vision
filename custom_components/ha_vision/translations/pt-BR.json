@@ -47,6 +47,7 @@
           "min_sharpness": "Nitidez mínima (Laplaciano)",
           "max_motion": "Movimento máximo do rosto (estabilidade)",
           "max_yaw": "Rotação lateral máxima (yaw)",
+          "max_pitch": "Inclinação vertical máxima (pitch)",
           "max_roll_deg": "Inclinação máxima da cabeça (graus)",
           "min_det_score": "Confiança mínima de detecção facial",
           "best_shot_window_s": "Janela de melhor frame (s)",

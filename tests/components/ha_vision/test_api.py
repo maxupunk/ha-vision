@@ -105,8 +105,15 @@ async def _create_mock_engine_app(
     async def latest_image(request: web.Request) -> web.Response:
         if err := _check_auth(request):
             return err
-        if request.match_info["kind"] == "face":
+        kind = request.match_info["kind"]
+        if kind == "face":
             return web.Response(status=404)
+        if kind == "snapshot":
+            return web.Response(
+                body=b"\xff\xd8\xffSNAP",
+                content_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
         return web.Response(body=b"\xff\xd8\xffPERSON", content_type="image/jpeg")
 
     async def list_persons(request: web.Request) -> web.Response:
@@ -294,6 +301,9 @@ async def test_engine_client_rest_and_ws(socket_enabled: Any, aiohttp_client: An
 
     assert await client.get_camera_image("laboratorio", "person") == b"\xff\xd8\xffPERSON"
     assert await client.get_camera_image("laboratorio", "face") is None
+    assert await client.get_camera_image("laboratorio", "snapshot") == b"\xff\xd8\xffSNAP"
+    with pytest.raises(ValueError, match="Unsupported camera image kind"):
+        await client.get_camera_image("laboratorio", "invalid")  # type: ignore[arg-type]
 
     persons = await client.list_persons()
     assert len(persons) == 1 and persons[0].name == "Maxuel"

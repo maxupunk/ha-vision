@@ -70,8 +70,8 @@ Clique em **Treinar pela câmera**, selecione uma câmera configurada e peça pa
 
 A precisão do reconhecimento depende muito mais da **qualidade** das amostras do que da quantidade:
 
-1. **Rosto o mais parado possível**: evite fotos tiradas andando ou virando a cabeça. O motor prioriza rostos estáveis e nítidos.
-2. **Olhando de frente (frontal)**: mantenha o rosto voltado para a câmera, com pouca rotação lateral ou inclinação.
+1. **Rosto o mais parado possível**: evite fotos tiradas andando ou virando a cabeça. No monitoramento contínuo, o motor exige **estabilidade em 3 quadros consecutivos** (parado antes, durante e depois do frame selecionado) e nitidez real na região interna do rosto/olhos — descartando automaticamente quadros borrados por movimento.
+2. **Olhando de frente (frontal)**: mantenha o rosto voltado para a câmera, sem rotação lateral excessiva (`max_yaw`), sem cabeça torta (`max_roll_deg`) e sem olhar muito para baixo ou para cima (`max_pitch`).
 3. **Boa iluminação uniforme**: prefira luz frontal natural ou ambiente bem iluminado; evite janelas fortes atrás da pessoa (contraluz) ou sombras duras sobre os olhos.
 4. **Sem borrão e bom enquadramento**: o rosto deve estar bem focado e ocupar boa parte da foto (mínimo de 80×80 px no recorte).
 5. **3 a 5 amostras variadas por pessoa**: inclua pequenas variações reais do dia a dia (com e sem óculos, luz diurna e luz artificial, ou amostras promovidas das próprias câmeras pela aba **Triagem**). Evite acumular dezenas de fotos quase idênticas ou de baixa qualidade — se uma foto estiver ruim, remova-a na galeria da pessoa.
@@ -84,7 +84,8 @@ Cada câmera cadastrada aparece em um cartão com:
 - **Status da câmera** (`online`, `offline`, `disabled`, `starting`, `error`) e **presença humana** (`Ocupado` / `Livre`);
 - **Contagem atual de pessoas** no enquadramento;
 - **Último rosto reconhecido** (com percentual de confiança);
-- **Pré-visualização** do último snapshot de pessoa e do último recorte facial;
+- **Pré-visualização ao vivo (`Ao vivo`)**: exibe o snapshot atual da câmera quando está online, com atualização suave a cada 10 segundos (sem piscar e pausada automaticamente ao sair da aba) e botão manual de atualização;
+- **Últimas capturas**: miniaturas compactas da **Última pessoa** e do **Último rosto** (exibidas apenas quando já existe captura, sem requisições 404);
 - **Interruptor de detecção contínua**: liga/desliga o monitoramento contínuo daquela câmera (equivale à entidade `switch.<camera>_detection`);
 - **Botão "Quem é?"**: executa uma identificação imediata (*best-shot*) na câmera — **mesmo se a detecção contínua estiver desligada** — e exibe os rostos encontrados com nome, confiança (%) e qualidade.
 
@@ -94,7 +95,7 @@ Cada câmera cadastrada aparece em um cartão com:
 
 Mostra em tempo real:
 - Status da conexão com o `ha-vision-engine`, dispositivo de aceleração em uso (ex.: OpenVINO GPU/CPU) e resumo de entidades;
-- Limiares atuais de reconhecimento e qualidade (confiança mínima, nitidez Laplaciana, tamanho mínimo do rosto, estabilidade/movimento, pose frontal e retenção da fila de triagem);
+- Limiares atuais de reconhecimento e qualidade (confiança mínima, nitidez na região interna/olhos, tamanho mínimo do rosto, estabilidade em 3 quadros, pose frontal com `max_yaw`/`max_pitch`/`max_roll_deg` e retenção da fila de triagem);
 - Atalho direto para a página nativa da integração em **Configurações → Dispositivos e serviços → HA Vision**, onde você adiciona/edita câmeras e ajusta todos os parâmetros via *Options Flow* do Home Assistant.
 
 ---

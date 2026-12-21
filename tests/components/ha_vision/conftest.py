@@ -134,7 +134,7 @@ class FakeEngineClient:
     async def get_camera_image(
         self,
         camera_id: str,
-        kind: Literal["person", "face"],
+        kind: Literal["person", "face", "snapshot"],
     ) -> bytes | None:
         return self.camera_images.get((camera_id, kind))
 

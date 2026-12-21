@@ -337,6 +337,10 @@ class HaVisionHub:
             state.person_count = int(msg.get("person_count", 0))
             if "ts" in msg and msg["ts"] is not None:
                 state.last_state_ts = float(msg["ts"])
+            if "last_person_ts" in msg and msg["last_person_ts"] is not None:
+                state.last_person_ts = float(msg["last_person_ts"])
+            if "last_face_ts" in msg and msg["last_face_ts"] is not None:
+                state.last_face_ts = float(msg["last_face_ts"])
             async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
             return
 
@@ -368,6 +372,7 @@ class HaVisionHub:
             last_face = LastFace.from_dict(msg)
             state = self.get_camera_state(camera_id)
             state.last_face = last_face
+            state.last_face_ts = last_face.ts
             if last_face.known and last_face.person_id:
                 self.person_last_camera[last_face.person_id] = {
                     "camera_id": camera_id,

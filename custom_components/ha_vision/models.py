@@ -14,6 +14,7 @@ from .const import (
     DEFAULT_HEARTBEAT_S,
     DEFAULT_HWACCEL,
     DEFAULT_MAX_MOTION,
+    DEFAULT_MAX_PITCH,
     DEFAULT_MAX_REVIEW_FACES,
     DEFAULT_MAX_ROLL_DEG,
     DEFAULT_MAX_YAW,
@@ -71,6 +72,7 @@ class CameraState:
     enabled: bool = True
     last_face: LastFace | None = None
     last_person_ts: float | None = None
+    last_face_ts: float | None = None
     last_state_ts: float | None = None
 
     @classmethod
@@ -80,6 +82,17 @@ class CameraState:
         last_face = LastFace.from_dict(raw_last_face) if isinstance(raw_last_face, dict) else None
         status = str(data.get("status", CAMERA_STATUS_STARTING))
         enabled = bool(data.get("enabled", status != "disabled"))
+        raw_last_person_ts = data.get("last_person_ts")
+        last_person_ts = float(raw_last_person_ts) if raw_last_person_ts is not None else None
+        raw_last_face_ts = data.get("last_face_ts")
+        if raw_last_face_ts is not None:
+            last_face_ts: float | None = float(raw_last_face_ts)
+        elif last_face is not None:
+            last_face_ts = last_face.ts
+        else:
+            last_face_ts = None
+        raw_last_state_ts = data.get("last_state_ts")
+        last_state_ts = float(raw_last_state_ts) if raw_last_state_ts is not None else None
         return cls(
             camera_id=camera_id,
             occupancy=bool(data.get("occupancy", False)),
@@ -88,8 +101,9 @@ class CameraState:
             error=data.get("error"),
             enabled=enabled,
             last_face=last_face,
-            last_person_ts=data.get("last_person_ts"),
-            last_state_ts=data.get("last_state_ts"),
+            last_person_ts=last_person_ts,
+            last_face_ts=last_face_ts,
+            last_state_ts=last_state_ts,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -103,6 +117,7 @@ class CameraState:
             "enabled": self.enabled,
             "last_face": self.last_face.to_dict() if self.last_face else None,
             "last_person_ts": self.last_person_ts,
+            "last_face_ts": self.last_face_ts,
             "last_state_ts": self.last_state_ts,
         }
 
@@ -292,6 +307,7 @@ class VisionSettings:
     min_sharpness: float = DEFAULT_MIN_SHARPNESS
     max_motion: float = DEFAULT_MAX_MOTION
     max_yaw: float = DEFAULT_MAX_YAW
+    max_pitch: float = DEFAULT_MAX_PITCH
     max_roll_deg: float = DEFAULT_MAX_ROLL_DEG
     min_det_score: float = DEFAULT_MIN_DET_SCORE
     best_shot_window_s: float = DEFAULT_BEST_SHOT_WINDOW_S
@@ -313,6 +329,7 @@ class VisionSettings:
             min_sharpness=float(data.get("min_sharpness", DEFAULT_MIN_SHARPNESS)),
             max_motion=float(data.get("max_motion", DEFAULT_MAX_MOTION)),
             max_yaw=float(data.get("max_yaw", DEFAULT_MAX_YAW)),
+            max_pitch=float(data.get("max_pitch", DEFAULT_MAX_PITCH)),
             max_roll_deg=float(data.get("max_roll_deg", DEFAULT_MAX_ROLL_DEG)),
             min_det_score=float(data.get("min_det_score", DEFAULT_MIN_DET_SCORE)),
             best_shot_window_s=float(data.get("best_shot_window_s", DEFAULT_BEST_SHOT_WINDOW_S)),

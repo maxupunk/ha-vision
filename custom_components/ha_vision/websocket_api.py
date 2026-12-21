@@ -17,6 +17,7 @@ import voluptuous as vol
 from .api import EngineConnectionError, EngineError
 from .config_flow import build_camera_subentry_data
 from .const import (
+    CAMERA_STATUS_ONLINE,
     CONF_CAMERA_ENTITY_ID,
     CONF_DETECT_URL,
     CONF_FACE_FPS,
@@ -173,7 +174,16 @@ def _serialize_camera(
     camera_name: str,
     state: CameraState,
 ) -> dict[str, Any]:
-    """Serialize a camera state with signed latest-image URLs."""
+    """Serialize a camera state with signed image URLs only when captures/streams exist."""
+    last_face_ts = (
+        state.last_face_ts
+        if state.last_face_ts is not None
+        else (state.last_face.ts if state.last_face is not None else None)
+    )
+    has_person_image = state.last_person_ts is not None
+    has_face_image = state.last_face is not None or state.last_face_ts is not None
+    is_online = state.status == CAMERA_STATUS_ONLINE
+
     return {
         "id": camera_id,
         "name": camera_name,
@@ -184,9 +194,23 @@ def _serialize_camera(
         "error": state.error,
         "last_face": state.last_face.to_dict() if state.last_face else None,
         "last_person_ts": state.last_person_ts,
+        "last_face_ts": last_face_ts,
         "last_state_ts": state.last_state_ts,
-        "last_person_url": sign_image_url(hass, entry_id, "camera_person", camera_id),
-        "last_face_url": sign_image_url(hass, entry_id, "camera_face", camera_id),
+        "last_person_url": (
+            sign_image_url(hass, entry_id, "camera_person", camera_id)
+            if has_person_image
+            else None
+        ),
+        "last_face_url": (
+            sign_image_url(hass, entry_id, "camera_face", camera_id)
+            if has_face_image
+            else None
+        ),
+        "snapshot_url": (
+            sign_image_url(hass, entry_id, "camera_snapshot", camera_id)
+            if is_online
+            else None
+        ),
     }
 
 
