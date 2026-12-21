@@ -1,0 +1,21 @@
+language: "pt-BR"
+intents:
+  HaVisionWhoIsThere:
+    data:
+      - sentences:
+          - "quem está na {camera}"
+          - "quem está no {camera}"
+          - "quem está em {camera}"
+          - "quem é na {camera}"
+          - "quem é no {camera}"
+          - "quem aparece na {camera}"
+          - "quem aparece no {camera}"
+          - "olhe quem está na {camera}"
+          - "olhe quem está no {camera}"
+          - "veja quem está na {camera}"
+          - "veja quem está no {camera}"
+          - "identifique quem está na {camera}"
+          - "identifique quem está no {camera}"
+lists:
+  camera:
+    wildcard: true

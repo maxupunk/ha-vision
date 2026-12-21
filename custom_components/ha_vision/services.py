@@ -1,0 +1,321 @@
+"""Services and shared camera/person resolution helpers for HA Vision."""
+
+from __future__ import annotations
+
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import (
+    area_registry as ar,
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+)
+from homeassistant.util import slugify
+import voluptuous as vol
+
+from .api import EngineConnectionError, EngineError
+from .const import DOMAIN, SERVICE_CAPTURE_SAMPLE, SERVICE_IDENTIFY
+from .entity import camera_device_identifier
+from .hub import HaVisionConfigEntry
+from .models import Person
+
+ATTR_CAMERA = "camera"
+ATTR_PERSON = "person"
+ATTR_DURATION_S = "duration_s"
+
+SERVICE_IDENTIFY_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_CAMERA): cv.string,
+        vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
+            vol.Coerce(float), vol.Range(min=0.5, max=30.0)
+        ),
+        vol.Optional("entity_id"): cv.entity_ids,
+        vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("area_id"): vol.All(cv.ensure_list, [cv.string]),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
+SERVICE_CAPTURE_SAMPLE_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_CAMERA): cv.string,
+        vol.Required(ATTR_PERSON): cv.string,
+        vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
+            vol.Coerce(float), vol.Range(min=0.5, max=30.0)
+        ),
+        vol.Optional("entity_id"): cv.entity_ids,
+        vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("area_id"): vol.All(cv.ensure_list, [cv.string]),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
+
+def get_loaded_entries(hass: HomeAssistant) -> list[HaVisionConfigEntry]:
+    """Return all currently loaded HA Vision config entries."""
+    return [
+        entry
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if entry.state is ConfigEntryState.LOADED
+    ]
+
+
+def _extract_camera_from_device(
+    device: dr.DeviceEntry,
+    entries_by_id: dict[str, HaVisionConfigEntry],
+) -> tuple[HaVisionConfigEntry, str, str] | None:
+    """Resolve (entry, camera_id, camera_name) from a HA Vision camera device."""
+    for domain, ident in device.identifiers:
+        if domain != DOMAIN or "_cam_" not in ident:
+            continue
+        entry_id, camera_id = ident.split("_cam_", 1)
+        entry = entries_by_id.get(entry_id)
+        if entry is not None:
+            return entry, camera_id, entry.runtime_data.hub.get_camera_name(camera_id)
+    return None
+
+
+def resolve_camera(
+    hass: HomeAssistant,
+    *,
+    camera_query: str | None = None,
+    entity_ids: list[str] | None = None,
+    device_ids: list[str] | None = None,
+    area_ids: list[str] | None = None,
+) -> tuple[HaVisionConfigEntry, str, str] | None:
+    """Resolve a camera by target entity/device/area or by name/slug/area query."""
+    entries = get_loaded_entries(hass)
+    if not entries:
+        return None
+    entries_by_id = {entry.entry_id: entry for entry in entries}
+
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    area_reg = ar.async_get(hass)
+
+    # 1. Explicit target entity_id
+    for entity_id in entity_ids or []:
+        ent_entry = ent_reg.async_get(entity_id)
+        if ent_entry and ent_entry.device_id:
+            device = dev_reg.async_get(ent_entry.device_id)
+            if device:
+                found = _extract_camera_from_device(device, entries_by_id)
+                if found:
+                    return found
+
+    # 2. Explicit target device_id
+    for device_id in device_ids or []:
+        device = dev_reg.async_get(device_id)
+        if device:
+            found = _extract_camera_from_device(device, entries_by_id)
+            if found:
+                return found
+
+    # 3. Explicit target area_id
+    for area_id in area_ids or []:
+        for entry in entries:
+            hub = entry.runtime_data.hub
+            for camera_id in hub.get_camera_subentries():
+                device = dev_reg.async_get_device_by_identifier(
+                    camera_device_identifier(entry.entry_id, camera_id),
+                    entry.entry_id,
+                )
+                if device and device.area_id == area_id:
+                    return entry, camera_id, hub.get_camera_name(camera_id)
+
+    # 4. Text query matching camera_id, camera display name, or device area name
+    if not camera_query:
+        return None
+
+    query_raw = camera_query.strip()
+    query_cf = query_raw.casefold()
+    query_slug = slugify(query_raw)
+
+    # Pass 4a: exact match on camera_id, camera_name, or slug
+    candidates: list[tuple[HaVisionConfigEntry, str, str, str | None]] = []
+    for entry in entries:
+        hub = entry.runtime_data.hub
+        all_cam_ids = list(hub.get_camera_subentries().keys())
+        for cam_id in hub.cameras:
+            if cam_id not in all_cam_ids:
+                all_cam_ids.append(cam_id)
+
+        for cam_id in all_cam_ids:
+            cam_name = hub.get_camera_name(cam_id)
+            device = dev_reg.async_get_device_by_identifier(
+                camera_device_identifier(entry.entry_id, cam_id),
+                entry.entry_id,
+            )
+            area_name: str | None = None
+            if device and device.area_id:
+                area = area_reg.async_get_area(device.area_id)
+                if area:
+                    area_name = area.name
+            candidates.append((entry, cam_id, cam_name, area_name))
+
+            if (
+                cam_id.casefold() == query_cf
+                or cam_id == query_slug
+                or cam_name.casefold() == query_cf
+                or (query_slug and slugify(cam_name) == query_slug)
+            ):
+                return entry, cam_id, cam_name
+
+    # Pass 4b: exact match on HA Area name or alias
+    for entry, cam_id, cam_name, area_name in candidates:
+        if area_name and (
+            area_name.casefold() == query_cf or (query_slug and slugify(area_name) == query_slug)
+        ):
+            return entry, cam_id, cam_name
+
+    # Pass 4c: partial / prefix match (e.g., "recepcao" -> "recepcao_assistencia")
+    if query_slug:
+        for entry, cam_id, cam_name, area_name in candidates:
+            if query_slug in cam_id or query_slug in slugify(cam_name):
+                return entry, cam_id, cam_name
+            if area_name and query_slug in slugify(area_name):
+                return entry, cam_id, cam_name
+
+    return None
+
+
+async def resolve_person(entry: HaVisionConfigEntry, person_query: str) -> Person | None:
+    """Resolve a person by ID or display name, refreshing from engine if needed."""
+    hub = entry.runtime_data.hub
+    query_raw = person_query.strip()
+    query_cf = query_raw.casefold()
+    query_slug = slugify(query_raw)
+
+    def _find() -> Person | None:
+        if query_raw in hub.persons:
+            return hub.persons[query_raw]
+        for person in hub.persons.values():
+            if person.name.casefold() == query_cf:
+                return person
+        if query_slug:
+            for person in hub.persons.values():
+                if slugify(person.name) == query_slug:
+                    return person
+        return None
+
+    found = _find()
+    if found is not None:
+        return found
+
+    try:
+        await hub.async_refresh_persons()
+    except (EngineConnectionError, EngineError):
+        return None
+    return _find()
+
+
+async def _async_handle_identify(call: ServiceCall) -> ServiceResponse:
+    """Handle ha_vision.identify service call."""
+    hass = call.hass
+    camera_query = call.data.get(ATTR_CAMERA)
+    duration_s = float(call.data.get(ATTR_DURATION_S, 3.0))
+
+    resolved = resolve_camera(
+        hass,
+        camera_query=camera_query,
+        entity_ids=call.data.get("entity_id"),
+        device_ids=call.data.get("device_id"),
+        area_ids=call.data.get("area_id"),
+    )
+    if resolved is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="camera_not_found",
+            translation_placeholders={"camera": str(camera_query or "target")},
+        )
+
+    entry, camera_id, camera_name = resolved
+    try:
+        results = await entry.runtime_data.client.identify(camera_id, duration_s=duration_s)
+    except EngineConnectionError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="engine_unreachable",
+        ) from err
+    except EngineError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="engine_error",
+            translation_placeholders={"detail": err.message},
+        ) from err
+
+    return {
+        "camera_id": camera_id,
+        "camera_name": camera_name,
+        "results": [result.to_dict() for result in results],
+    }
+
+
+async def _async_handle_capture_sample(call: ServiceCall) -> ServiceResponse:
+    """Handle ha_vision.capture_sample service call."""
+    hass = call.hass
+    camera_query = call.data.get(ATTR_CAMERA)
+    person_query = str(call.data[ATTR_PERSON])
+    duration_s = float(call.data.get(ATTR_DURATION_S, 3.0))
+
+    resolved = resolve_camera(
+        hass,
+        camera_query=camera_query,
+        entity_ids=call.data.get("entity_id"),
+        device_ids=call.data.get("device_id"),
+        area_ids=call.data.get("area_id"),
+    )
+    if resolved is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="camera_not_found",
+            translation_placeholders={"camera": str(camera_query or "target")},
+        )
+
+    entry, camera_id, _camera_name = resolved
+    person = await resolve_person(entry, person_query)
+    if person is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="person_not_found",
+            translation_placeholders={"person": person_query},
+        )
+
+    try:
+        sample = await entry.runtime_data.client.capture_sample(
+            camera_id, person.id, duration_s=duration_s
+        )
+    except EngineConnectionError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="engine_unreachable",
+        ) from err
+    except EngineError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="engine_error",
+            translation_placeholders={"detail": err.message},
+        ) from err
+
+    return sample.to_dict()
+
+
+def async_register_services(hass: HomeAssistant) -> None:
+    """Register HA Vision services idempotently."""
+    if not hass.services.has_service(DOMAIN, SERVICE_IDENTIFY):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_IDENTIFY,
+            _async_handle_identify,
+            schema=SERVICE_IDENTIFY_SCHEMA,
+            supports_response=SupportsResponse.ONLY,
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_CAPTURE_SAMPLE):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_CAPTURE_SAMPLE,
+            _async_handle_capture_sample,
+            schema=SERVICE_CAPTURE_SAMPLE_SCHEMA,
+            supports_response=SupportsResponse.OPTIONAL,
+        )

@@ -1,0 +1,54 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "person_occupancy": {
+        "default": "mdi:motion-sensor-off",
+        "state": {
+          "on": "mdi:account-alert",
+          "off": "mdi:account-off-outline"
+        }
+      }
+    },
+    "sensor": {
+      "person_count": {
+        "default": "mdi:account-group"
+      },
+      "last_recognized_face": {
+        "default": "mdi:face-recognition"
+      },
+      "last_camera": {
+        "default": "mdi:cctv"
+      }
+    },
+    "image": {
+      "last_person": {
+        "default": "mdi:account-box"
+      },
+      "last_face": {
+        "default": "mdi:face-recognition"
+      }
+    },
+    "switch": {
+      "detection": {
+        "default": "mdi:eye-outline",
+        "state": {
+          "on": "mdi:eye",
+          "off": "mdi:eye-off"
+        }
+      }
+    },
+    "button": {
+      "identify": {
+        "default": "mdi:face-recognition"
+      }
+    }
+  },
+  "services": {
+    "identify": {
+      "service": "mdi:face-recognition"
+    },
+    "capture_sample": {
+      "service": "mdi:camera-account"
+    }
+  }
+}

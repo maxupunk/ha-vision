@@ -1,0 +1,423 @@
+"""WebSocket hub and runtime state coordinator for HA Vision."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass
+import logging
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
+from homeassistant.const import CONF_NAME
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import slugify
+
+from .api import EngineClient, EngineConnectionError, EngineError
+from .const import (
+    CAMERA_STATUS_DISABLED,
+    CONF_CAMERA_ENTITY_ID,
+    CONF_CAMERA_ID,
+    CONF_DETECT_URL,
+    CONF_ENABLED,
+    CONF_FACE_FPS,
+    CONF_FPS,
+    CONF_HEARTBEAT_S,
+    CONF_MIN_FRAMES_ON,
+    CONF_MOTION_THRESHOLD,
+    CONF_OFF_DELAY_S,
+    CONF_PERSON_CONFIDENCE,
+    CONF_RECORD_URL,
+    CONF_SOURCE_TYPE,
+    DEFAULT_FACE_FPS,
+    DEFAULT_FPS,
+    DEFAULT_HEARTBEAT_S,
+    DEFAULT_MIN_FRAMES_ON,
+    DEFAULT_MOTION_THRESHOLD,
+    DEFAULT_OFF_DELAY_S,
+    DEFAULT_PERSON_CONFIDENCE,
+    DOMAIN,
+    EVENT_FACE_RECOGNIZED,
+    EVENT_PERSON_DETECTED,
+    SOURCE_TYPE_HA_CAMERA,
+    SUBENTRY_TYPE_CAMERA,
+    signal_camera_state,
+    signal_connection_changed,
+    signal_faces_changed,
+    signal_persons_changed,
+)
+from .models import CameraConfig, CameraState, EngineConfig, LastFace, Person, VisionSettings
+
+_LOGGER = logging.getLogger(__name__)
+
+_RECONNECT_INITIAL_DELAY_S = 1.0
+_RECONNECT_MAX_DELAY_S = 30.0
+
+
+@dataclass(slots=True)
+class HaVisionRuntimeData:
+    """Runtime data stored on each HA Vision ConfigEntry."""
+
+    client: EngineClient
+    hub: HaVisionHub
+
+
+type HaVisionConfigEntry = ConfigEntry[HaVisionRuntimeData]
+
+
+async def _resolve_ha_camera_stream(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Resolve an RTSP/stream URL from a Home Assistant camera entity."""
+    try:
+        from homeassistant.components.camera import async_get_stream_source  # noqa: PLC0415
+    except ImportError:
+        _LOGGER.debug("Home Assistant camera component is not available")
+        return None
+
+    try:
+        return await async_get_stream_source(hass, entity_id)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Could not resolve stream source for %s: %s", entity_id, err)
+        return None
+
+
+def camera_id_from_subentry(subentry: ConfigSubentry) -> str:
+    """Return the stable slug camera_id for a camera ConfigSubentry."""
+    configured = subentry.data.get(CONF_CAMERA_ID)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    name = str(subentry.data.get(CONF_NAME) or subentry.title or subentry.subentry_id)
+    return slugify(name) or subentry.subentry_id
+
+
+class HaVisionHub:
+    """Manages the persistent WebSocket connection and state cache for one engine."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        client: EngineClient,
+    ) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.client = client
+
+        self.connected: bool = False
+        self.cameras: dict[str, CameraState] = {}
+        self.persons: dict[str, Person] = {}
+        self.person_last_camera: dict[str, dict[str, Any]] = {}
+
+        self._ws_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    @property
+    def entry_id(self) -> str:
+        """Return config entry ID."""
+        return self.entry.entry_id
+
+    def get_camera_subentries(self) -> dict[str, ConfigSubentry]:
+        """Return mapping of camera_id -> ConfigSubentry for all camera subentries."""
+        result: dict[str, ConfigSubentry] = {}
+        for subentry in self.entry.subentries.values():
+            if subentry.subentry_type == SUBENTRY_TYPE_CAMERA:
+                result[camera_id_from_subentry(subentry)] = subentry
+        return result
+
+    def get_camera_name(self, camera_id: str) -> str:
+        """Return human-readable camera name for a camera_id."""
+        subentry = self.get_camera_subentries().get(camera_id)
+        if subentry is not None:
+            return str(subentry.data.get(CONF_NAME) or subentry.title or camera_id)
+        return camera_id
+
+    def get_camera_state(self, camera_id: str) -> CameraState:
+        """Return cached CameraState, creating a default entry if absent."""
+        state = self.cameras.get(camera_id)
+        if state is None:
+            state = CameraState(camera_id=camera_id)
+            self.cameras[camera_id] = state
+        return state
+
+    async def async_start(self) -> None:
+        """Start the background WebSocket listener task."""
+        if self._ws_task is not None and not self._ws_task.done():
+            return
+        self._stop_event.clear()
+
+        # Seed default camera states from configured subentries.
+        for cam_id in self.get_camera_subentries():
+            self.cameras.setdefault(cam_id, CameraState(camera_id=cam_id))
+
+        # Initial persons fetch (non-fatal if transiently unavailable).
+        try:
+            await self.async_refresh_persons()
+        except (EngineConnectionError, EngineError) as err:
+            _LOGGER.debug("Initial persons fetch failed: %s", err)
+
+        self._ws_task = self.entry.async_create_background_task(
+            self.hass,
+            self._ws_loop(),
+            name=f"{DOMAIN}_ws_{self.entry_id}",
+        )
+
+    async def async_stop(self) -> None:
+        """Stop the background WebSocket listener cleanly."""
+        self._stop_event.set()
+        if self._ws_task is not None:
+            self._ws_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._ws_task
+            self._ws_task = None
+        if self.connected:
+            self.connected = False
+            async_dispatcher_send(self.hass, signal_connection_changed(self.entry_id))
+
+    async def async_refresh_persons(self) -> list[Person]:
+        """Fetch latest person list from engine and update local cache."""
+        persons = await self.client.list_persons()
+        self.persons = {person.id: person for person in persons}
+        # Clean up stale sightings for deleted persons.
+        for pid in list(self.person_last_camera):
+            if pid not in self.persons:
+                self.person_last_camera.pop(pid, None)
+        return persons
+
+    async def async_build_engine_config(self) -> EngineConfig:
+        """Build EngineConfig from entry options and camera subentries."""
+        settings = VisionSettings.from_dict(dict(self.entry.options))
+        cameras: list[CameraConfig] = []
+
+        for cam_id, subentry in self.get_camera_subentries().items():
+            data = subentry.data
+            name = str(data.get(CONF_NAME) or subentry.title or cam_id)
+            source_type = str(data.get(CONF_SOURCE_TYPE, "rtsp"))
+
+            detect_url: str | None = None
+            record_url: str | None = None
+            if source_type == SOURCE_TYPE_HA_CAMERA:
+                entity_id = str(data.get(CONF_CAMERA_ENTITY_ID, ""))
+                if entity_id:
+                    detect_url = await _resolve_ha_camera_stream(self.hass, entity_id)
+                if not detect_url:
+                    _LOGGER.warning(
+                        "Skipping camera %s (%s): could not obtain stream URL from %s",
+                        name,
+                        cam_id,
+                        entity_id,
+                    )
+                    continue
+            else:
+                detect_url = str(data.get(CONF_DETECT_URL, "")).strip()
+                raw_record = data.get(CONF_RECORD_URL)
+                record_url = str(raw_record).strip() if raw_record else None
+                if not detect_url:
+                    _LOGGER.warning("Skipping camera %s (%s): empty detect_url", name, cam_id)
+                    continue
+
+            existing_state = self.cameras.get(cam_id)
+            enabled = (
+                existing_state.enabled
+                if existing_state is not None
+                else bool(data.get(CONF_ENABLED, True))
+            )
+
+            cameras.append(
+                CameraConfig(
+                    id=cam_id,
+                    name=name,
+                    detect_url=detect_url,
+                    record_url=record_url,
+                    fps=float(data.get(CONF_FPS, DEFAULT_FPS)),
+                    face_fps=float(data.get(CONF_FACE_FPS, DEFAULT_FACE_FPS)),
+                    enabled=enabled,
+                    person_confidence=float(
+                        data.get(CONF_PERSON_CONFIDENCE, DEFAULT_PERSON_CONFIDENCE)
+                    ),
+                    min_frames_on=int(data.get(CONF_MIN_FRAMES_ON, DEFAULT_MIN_FRAMES_ON)),
+                    off_delay_s=float(data.get(CONF_OFF_DELAY_S, DEFAULT_OFF_DELAY_S)),
+                    motion_threshold=float(
+                        data.get(CONF_MOTION_THRESHOLD, DEFAULT_MOTION_THRESHOLD)
+                    ),
+                    heartbeat_s=float(data.get(CONF_HEARTBEAT_S, DEFAULT_HEARTBEAT_S)),
+                )
+            )
+
+        return EngineConfig(settings=settings, cameras=cameras)
+
+    async def async_push_config(self) -> EngineConfig:
+        """Build and push full configuration to the engine."""
+        config = await self.async_build_engine_config()
+        saved = await self.client.put_config(config)
+
+        # Ensure camera cache contains all pushed cameras and drops removed ones.
+        configured_ids = {cam.id for cam in config.cameras}
+        for cam in config.cameras:
+            state = self.cameras.setdefault(
+                cam.id,
+                CameraState(camera_id=cam.id, enabled=cam.enabled),
+            )
+            state.enabled = cam.enabled
+        for cam_id in list(self.cameras):
+            if cam_id not in configured_ids and cam_id not in self.get_camera_subentries():
+                self.cameras.pop(cam_id, None)
+
+        async_dispatcher_send(self.hass, signal_camera_state(self.entry_id))
+        return saved
+
+    async def async_set_camera_enabled(self, camera_id: str, enabled: bool) -> None:
+        """Toggle camera enabled state on engine and update local cache."""
+        await self.client.set_camera_enabled(camera_id, enabled)
+        state = self.get_camera_state(camera_id)
+        state.enabled = enabled
+        if not enabled:
+            state.status = CAMERA_STATUS_DISABLED
+            state.occupancy = False
+            state.person_count = 0
+        async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+
+    async def _ws_loop(self) -> None:
+        """Maintain WebSocket connection with exponential backoff."""
+        delay = _RECONNECT_INITIAL_DELAY_S
+
+        while not self._stop_event.is_set():
+            try:
+                async for message in self.client.ws_messages():
+                    if not self.connected:
+                        self.connected = True
+                        delay = _RECONNECT_INITIAL_DELAY_S
+                        async_dispatcher_send(
+                            self.hass, signal_connection_changed(self.entry_id)
+                        )
+                    await self.async_handle_message(message)
+            except asyncio.CancelledError:
+                raise
+            except (EngineConnectionError, EngineError) as err:
+                _LOGGER.warning("HA Vision WebSocket disconnected: %s", err)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Unexpected error in HA Vision WebSocket loop")
+
+            if self.connected:
+                self.connected = False
+                async_dispatcher_send(self.hass, signal_connection_changed(self.entry_id))
+
+            if self._stop_event.is_set():
+                break
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                break
+            except TimeoutError:
+                delay = min(delay * 2.0, _RECONNECT_MAX_DELAY_S)
+
+    async def async_handle_message(self, msg: dict[str, Any]) -> None:
+        """Process a single JSON message from the engine WebSocket."""
+        msg_type = msg.get("type")
+
+        if msg_type == "snapshot":
+            raw_cameras = msg.get("cameras")
+            if isinstance(raw_cameras, dict):
+                for cam_id, cam_data in raw_cameras.items():
+                    if isinstance(cam_data, dict):
+                        self.cameras[cam_id] = CameraState.from_dict(cam_id, cam_data)
+            try:
+                await self.async_refresh_persons()
+            except (EngineConnectionError, EngineError) as err:
+                _LOGGER.debug("Failed to refresh persons on WS snapshot: %s", err)
+            async_dispatcher_send(self.hass, signal_camera_state(self.entry_id))
+            async_dispatcher_send(self.hass, signal_persons_changed(self.entry_id))
+            return
+
+        if msg_type == "state":
+            camera_id = msg.get("camera")
+            if not isinstance(camera_id, str):
+                return
+            state = self.get_camera_state(camera_id)
+            state.occupancy = bool(msg.get("occupancy", False))
+            state.person_count = int(msg.get("person_count", 0))
+            if "ts" in msg and msg["ts"] is not None:
+                state.last_state_ts = float(msg["ts"])
+            async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+            return
+
+        if msg_type == "person_detected":
+            camera_id = msg.get("camera")
+            if not isinstance(camera_id, str):
+                return
+            ts = float(msg.get("ts", 0.0))
+            count = int(msg.get("count", 0))
+            state = self.get_camera_state(camera_id)
+            state.last_person_ts = ts
+            state.person_count = count
+            state.occupancy = count > 0 or state.occupancy
+            self.hass.bus.async_fire(
+                EVENT_PERSON_DETECTED,
+                {
+                    "camera": camera_id,
+                    "count": count,
+                    "timestamp": ts,
+                },
+            )
+            async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+            return
+
+        if msg_type == "face_recognized":
+            camera_id = msg.get("camera")
+            if not isinstance(camera_id, str):
+                return
+            last_face = LastFace.from_dict(msg)
+            state = self.get_camera_state(camera_id)
+            state.last_face = last_face
+            if last_face.known and last_face.person_id:
+                self.person_last_camera[last_face.person_id] = {
+                    "camera_id": camera_id,
+                    "camera_name": self.get_camera_name(camera_id),
+                    "ts": last_face.ts,
+                    "confidence": last_face.confidence,
+                }
+            self.hass.bus.async_fire(
+                EVENT_FACE_RECOGNIZED,
+                {
+                    "camera": camera_id,
+                    "person_id": last_face.person_id,
+                    "person": last_face.person,
+                    "confidence": last_face.confidence,
+                    "known": last_face.known,
+                    "face_id": last_face.face_id,
+                    "timestamp": last_face.ts,
+                },
+            )
+            async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+            return
+
+        if msg_type == "camera_status":
+            camera_id = msg.get("camera")
+            if not isinstance(camera_id, str):
+                return
+            status = str(msg.get("status", "starting"))
+            error = msg.get("error")
+            state = self.get_camera_state(camera_id)
+            state.status = status
+            state.error = str(error) if error is not None else None
+            if status == CAMERA_STATUS_DISABLED:
+                state.enabled = False
+                state.occupancy = False
+                state.person_count = 0
+            elif status in ("starting", "online"):
+                state.enabled = True
+            async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+            return
+
+        if msg_type == "persons_changed":
+            try:
+                await self.async_refresh_persons()
+            except (EngineConnectionError, EngineError) as err:
+                _LOGGER.warning("Failed to refresh persons after persons_changed: %s", err)
+            async_dispatcher_send(self.hass, signal_persons_changed(self.entry_id))
+            return
+
+        if msg_type == "faces_changed":
+            async_dispatcher_send(self.hass, signal_faces_changed(self.entry_id))
+            return
+
+        _LOGGER.debug("Ignoring unknown HA Vision WS message type: %s", msg_type)

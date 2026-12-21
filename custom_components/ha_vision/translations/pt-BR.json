@@ -1,0 +1,225 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Conectar ao HA Vision Engine",
+        "description": "Informe os dados de conexão do container local ha-vision-engine.",
+        "data": {
+          "host": "Host",
+          "port": "Porta",
+          "api_key": "Chave de API (opcional)"
+        },
+        "data_description": {
+          "host": "Nome do host ou endereço IP do serviço ha-vision-engine.",
+          "port": "Porta HTTP/WebSocket (padrão: 8765).",
+          "api_key": "Segredo configurado em HA_VISION_API_KEY, se habilitado."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigurar HA Vision Engine",
+        "description": "Atualize os dados de conexão do motor HA Vision.",
+        "data": {
+          "host": "Host",
+          "port": "Porta",
+          "api_key": "Chave de API (opcional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Não foi possível conectar ao motor HA Vision.",
+      "invalid_auth": "Chave de API inválida.",
+      "unknown": "Erro inesperado."
+    },
+    "abort": {
+      "already_configured": "Este motor HA Vision já está configurado.",
+      "reconfigure_successful": "Configuração do HA Vision atualizada."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ajustes de Reconhecimento e Qualidade",
+        "description": "Ajuste limiares de reconhecimento facial, filtros de nitidez/estabilidade, aceleração de hardware e retenção da fila de triagem.",
+        "data": {
+          "recognition_threshold": "Limiar de reconhecimento",
+          "review_margin": "Margem da fila de triagem",
+          "min_face_size": "Tamanho mínimo do rosto (px)",
+          "min_sharpness": "Nitidez mínima (Laplaciano)",
+          "max_motion": "Movimento máximo do rosto (estabilidade)",
+          "max_yaw": "Rotação lateral máxima (yaw)",
+          "max_roll_deg": "Inclinação máxima da cabeça (graus)",
+          "min_det_score": "Confiança mínima de detecção facial",
+          "best_shot_window_s": "Janela de melhor frame (s)",
+          "recognition_cooldown_s": "Intervalo entre reconhecimentos (s)",
+          "device": "Dispositivo de inferência",
+          "hwaccel": "Aceleração de hardware FFmpeg",
+          "retention_days": "Retenção da fila de triagem (dias)",
+          "max_review_faces": "Máximo de rostos armazenados na triagem"
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "camera": {
+      "entry_type": "Câmera",
+      "initiate_flow": {
+        "user": "Adicionar câmera",
+        "reconfigure": "Reconfigurar câmera"
+      },
+      "step": {
+        "user": {
+          "title": "Adicionar Câmera",
+          "description": "Escolha o nome da câmera e a fonte de vídeo.",
+          "data": {
+            "name": "Nome da câmera",
+            "source_type": "Tipo de fonte"
+          }
+        },
+        "rtsp": {
+          "title": "Configuração de Câmera RTSP",
+          "description": "Configure os streams RTSP e os parâmetros de detecção desta câmera.",
+          "data": {
+            "name": "Nome da câmera",
+            "detect_url": "URL do stream de detecção (substream)",
+            "record_url": "URL do stream principal (opcional, alta resolução para rosto)",
+            "fps": "FPS de detecção de pessoas",
+            "face_fps": "FPS de reconhecimento facial",
+            "person_confidence": "Confiança mínima de pessoa",
+            "min_frames_on": "Frames seguidos para ativar presença",
+            "off_delay_s": "Atraso para desligar presença (s)",
+            "motion_threshold": "Limiar do pré-filtro de movimento",
+            "heartbeat_s": "Intervalo de verificação periódica (s)"
+          }
+        },
+        "ha_camera": {
+          "title": "Configuração de Câmera do Home Assistant",
+          "description": "Selecione uma entidade camera.* do Home Assistant e configure os parâmetros de detecção.",
+          "data": {
+            "name": "Nome da câmera",
+            "camera_entity_id": "Entidade de câmera",
+            "fps": "FPS de detecção de pessoas",
+            "face_fps": "FPS de reconhecimento facial",
+            "person_confidence": "Confiança mínima de pessoa",
+            "min_frames_on": "Frames seguidos para ativar presença",
+            "off_delay_s": "Atraso para desligar presença (s)",
+            "motion_threshold": "Limiar do pré-filtro de movimento",
+            "heartbeat_s": "Intervalo de verificação periódica (s)"
+          }
+        }
+      },
+      "error": {
+        "invalid_url": "Informe uma URL RTSP ou de stream válida.",
+        "missing_camera_entity": "Selecione uma entidade de câmera do Home Assistant.",
+        "duplicate_camera": "Já existe uma câmera com este nome/identificador."
+      },
+      "abort": {
+        "reconfigure_successful": "Configuração da câmera atualizada."
+      }
+    }
+  },
+  "selector": {
+    "source_type": {
+      "options": {
+        "rtsp": "URL RTSP",
+        "ha_camera": "Entidade de câmera do Home Assistant"
+      }
+    },
+    "device": {
+      "options": {
+        "AUTO": "Automático (GPU com fallback para CPU)",
+        "GPU": "GPU Intel (OpenVINO)",
+        "CPU": "CPU"
+      }
+    },
+    "hwaccel": {
+      "options": {
+        "none": "Decodificação por software",
+        "vaapi": "VAAPI (decodificação por hardware Intel)"
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "person_occupancy": {
+        "name": "Presença de pessoa"
+      }
+    },
+    "sensor": {
+      "person_count": {
+        "name": "Contagem de pessoas"
+      },
+      "last_recognized_face": {
+        "name": "Último rosto reconhecido"
+      },
+      "last_camera": {
+        "name": "Última câmera"
+      }
+    },
+    "image": {
+      "last_person": {
+        "name": "Última pessoa"
+      },
+      "last_face": {
+        "name": "Último rosto"
+      }
+    },
+    "switch": {
+      "detection": {
+        "name": "Detecção"
+      }
+    },
+    "button": {
+      "identify": {
+        "name": "Identificar"
+      }
+    }
+  },
+  "services": {
+    "identify": {
+      "name": "Identificar quem está na câmera",
+      "description": "Executa identificação facial sob demanda (funciona mesmo com a detecção contínua desligada).",
+      "fields": {
+        "camera": {
+          "name": "Câmera",
+          "description": "Identificador (slug) ou nome da câmera."
+        },
+        "duration_s": {
+          "name": "Duração da captura",
+          "description": "Segundos coletando frames para escolher o melhor rosto."
+        }
+      }
+    },
+    "capture_sample": {
+      "name": "Capturar amostra de treino",
+      "description": "Captura uma foto nítida do rosto na câmera e adiciona ao perfil da pessoa.",
+      "fields": {
+        "camera": {
+          "name": "Câmera",
+          "description": "Identificador (slug) ou nome da câmera."
+        },
+        "person": {
+          "name": "Pessoa",
+          "description": "ID ou nome da pessoa."
+        },
+        "duration_s": {
+          "name": "Duração da captura",
+          "description": "Segundos aguardando um rosto frontal nítido."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "camera_not_found": {
+      "message": "Câmera '{camera}' não encontrada no HA Vision."
+    },
+    "person_not_found": {
+      "message": "Pessoa '{person}' não encontrada no HA Vision."
+    },
+    "engine_unreachable": {
+      "message": "O motor HA Vision está indisponível no momento."
+    },
+    "engine_error": {
+      "message": "Erro no motor HA Vision: {detail}"
+    }
+  }
+}

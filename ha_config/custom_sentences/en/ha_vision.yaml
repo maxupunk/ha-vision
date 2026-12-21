@@ -1,0 +1,15 @@
+language: "en"
+intents:
+  HaVisionWhoIsThere:
+    data:
+      - sentences:
+          - "who is in [the] {camera}"
+          - "who is at [the] {camera}"
+          - "who is on [the] {camera}"
+          - "check who is in [the] {camera}"
+          - "check who is at [the] {camera}"
+          - "identify who is in [the] {camera}"
+          - "identify who is at [the] {camera}"
+lists:
+  camera:
+    wildcard: true

@@ -1,0 +1,305 @@
+"""Tests for HA Vision config flow, options flow, and camera subentry flow."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+from homeassistant import config_entries
+from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+
+from custom_components.ha_vision.api import EngineConnectionError, EngineError
+from custom_components.ha_vision.const import (
+    CONF_API_KEY,
+    CONF_CAMERA_ENTITY_ID,
+    CONF_CAMERA_ID,
+    CONF_DETECT_URL,
+    CONF_DEVICE,
+    CONF_FPS,
+    CONF_HWACCEL,
+    CONF_MIN_SHARPNESS,
+    CONF_RECOGNITION_THRESHOLD,
+    CONF_RECORD_URL,
+    CONF_SOURCE_TYPE,
+    DOMAIN,
+    SOURCE_TYPE_HA_CAMERA,
+    SOURCE_TYPE_RTSP,
+    SUBENTRY_TYPE_CAMERA,
+)
+from custom_components.ha_vision.models import EngineConfig
+
+from .conftest import FakeEngineClient, create_mock_entry, setup_integration
+
+
+async def test_user_flow_success_and_duplicate_abort(hass: HomeAssistant) -> None:
+    """Test creating a hub entry and preventing duplicates."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "user"
+
+    with (
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.health",
+            new=AsyncMock(return_value={"status": "ok"}),
+        ),
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.get_config",
+            new=AsyncMock(return_value=EngineConfig()),
+        ),
+        patch("custom_components.ha_vision.async_setup_entry", return_value=True),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: "10.0.0.200", CONF_PORT: 8765, CONF_API_KEY: "my-key"},
+        )
+        await hass.async_block_till_done()
+
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert result2["title"] == "HA Vision (10.0.0.200:8765)"
+    assert result2["data"] == {
+        CONF_HOST: "10.0.0.200",
+        CONF_PORT: 8765,
+        CONF_API_KEY: "my-key",
+    }
+
+    # Duplicate host:port aborts
+    dup = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    with (
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.health",
+            new=AsyncMock(return_value={"status": "ok"}),
+        ),
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.get_config",
+            new=AsyncMock(return_value=EngineConfig()),
+        ),
+    ):
+        dup2 = await hass.config_entries.flow.async_configure(
+            dup["flow_id"],
+            {CONF_HOST: "10.0.0.200", CONF_PORT: 8765, CONF_API_KEY: ""},
+        )
+    assert dup2["type"] is FlowResultType.ABORT
+    assert dup2["reason"] == "already_configured"
+
+
+async def test_user_flow_connection_and_auth_errors(hass: HomeAssistant) -> None:
+    """Test error handling for unreachable engine and invalid API key."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+
+    with patch(
+        "custom_components.ha_vision.config_flow.EngineClient.health",
+        new=AsyncMock(side_effect=EngineConnectionError("timeout")),
+    ):
+        err_conn = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: "10.0.0.200", CONF_PORT: 8765, CONF_API_KEY: ""},
+        )
+    assert err_conn["type"] is FlowResultType.FORM
+    assert err_conn["errors"] == {"base": "cannot_connect"}
+
+    with (
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.health",
+            new=AsyncMock(return_value={"status": "ok"}),
+        ),
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.get_config",
+            new=AsyncMock(side_effect=EngineError("Unauthorized", status=401)),
+        ),
+    ):
+        err_auth = await hass.config_entries.flow.async_configure(
+            err_conn["flow_id"],
+            {CONF_HOST: "10.0.0.200", CONF_PORT: 8765, CONF_API_KEY: "bad"},
+        )
+    assert err_auth["type"] is FlowResultType.FORM
+    assert err_auth["errors"] == {"base": "invalid_auth"}
+
+
+async def test_reconfigure_flow(hass: HomeAssistant) -> None:
+    """Test updating host, port, and API key via reconfigure step."""
+    entry = create_mock_entry(subentries=[])
+    fake_client = FakeEngineClient()
+    await setup_integration(hass, entry, fake_client)
+
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+
+    with (
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.health",
+            new=AsyncMock(return_value={"status": "ok"}),
+        ),
+        patch(
+            "custom_components.ha_vision.config_flow.EngineClient.get_config",
+            new=AsyncMock(return_value=EngineConfig()),
+        ),
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: "10.0.0.201", CONF_PORT: 9000, CONF_API_KEY: "new-key"},
+        )
+        await hass.async_block_till_done()
+
+    assert result2["type"] is FlowResultType.ABORT
+    assert result2["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_HOST] == "10.0.0.201"
+    assert entry.data[CONF_PORT] == 9000
+    assert entry.data[CONF_API_KEY] == "new-key"
+
+
+async def test_options_flow(hass: HomeAssistant) -> None:
+    """Test editing global VisionSettings via OptionsFlow."""
+    entry = create_mock_entry(subentries=[])
+    fake_client = FakeEngineClient()
+    await setup_integration(hass, entry, fake_client)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        result2 = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_RECOGNITION_THRESHOLD: 0.55,
+                CONF_MIN_SHARPNESS: 85.0,
+                CONF_DEVICE: "GPU",
+                CONF_HWACCEL: "vaapi",
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_RECOGNITION_THRESHOLD] == 0.55
+    assert entry.options[CONF_MIN_SHARPNESS] == 85.0
+    assert entry.options[CONF_DEVICE] == "GPU"
+    assert entry.options[CONF_HWACCEL] == "vaapi"
+
+
+async def test_camera_subentry_add_rtsp_ha_camera_and_reconfigure(hass: HomeAssistant) -> None:
+    """Test adding RTSP and HA camera subentries and reconfiguring an existing camera."""
+    entry = create_mock_entry(subentries=[])
+    fake_client = FakeEngineClient()
+    await setup_integration(hass, entry, fake_client)
+
+    # 1. Add RTSP camera subentry
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        res = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, SUBENTRY_TYPE_CAMERA),
+            context={"source": config_entries.SOURCE_USER},
+        )
+        assert res["type"] is FlowResultType.FORM
+        assert res["step_id"] == "user"
+
+        res = await hass.config_entries.subentries.async_configure(
+            res["flow_id"],
+            {CONF_NAME: "Recepção Assistência", CONF_SOURCE_TYPE: SOURCE_TYPE_RTSP},
+        )
+        assert res["type"] is FlowResultType.FORM
+        assert res["step_id"] == "rtsp"
+
+        # Invalid URL validation error
+        res_err = await hass.config_entries.subentries.async_configure(
+            res["flow_id"],
+            {CONF_NAME: "Recepção Assistência", CONF_DETECT_URL: "not-a-url"},
+        )
+        assert res_err["type"] is FlowResultType.FORM
+        assert res_err["errors"][CONF_DETECT_URL] == "invalid_url"
+
+        # Valid RTSP submission
+        res_done = await hass.config_entries.subentries.async_configure(
+            res_err["flow_id"],
+            {
+                CONF_NAME: "Recepção Assistência",
+                CONF_DETECT_URL: "rtsp://10.0.0.10:554/ch2_sub",
+                CONF_RECORD_URL: "rtsp://10.0.0.10:554/ch2_main",
+                CONF_FPS: 4.0,
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert res_done["type"] is FlowResultType.CREATE_ENTRY
+    assert len(entry.subentries) == 1
+    rtsp_sub = next(iter(entry.subentries.values()))
+    assert rtsp_sub.data[CONF_CAMERA_ID] == "recepcao_assistencia"
+    assert rtsp_sub.data[CONF_FPS] == 4.0
+
+    # 2. Duplicate camera name rejected
+    dup_flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_CAMERA),
+        context={"source": config_entries.SOURCE_USER},
+    )
+    dup_res = await hass.config_entries.subentries.async_configure(
+        dup_flow["flow_id"],
+        {CONF_NAME: "Recepção Assistência", CONF_SOURCE_TYPE: SOURCE_TYPE_RTSP},
+    )
+    assert dup_res["type"] is FlowResultType.FORM
+    assert dup_res["errors"] == {"base": "duplicate_camera"}
+
+    # 3. Add HA camera entity subentry
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        ha_cam = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, SUBENTRY_TYPE_CAMERA),
+            context={"source": config_entries.SOURCE_USER},
+        )
+        ha_cam = await hass.config_entries.subentries.async_configure(
+            ha_cam["flow_id"],
+            {CONF_NAME: "Campainha Casa", CONF_SOURCE_TYPE: SOURCE_TYPE_HA_CAMERA},
+        )
+        assert ha_cam["step_id"] == "ha_camera"
+
+        ha_cam_done = await hass.config_entries.subentries.async_configure(
+            ha_cam["flow_id"],
+            {CONF_NAME: "Campainha Casa", CONF_CAMERA_ENTITY_ID: "camera.campainha_casa"},
+        )
+        await hass.async_block_till_done()
+
+    assert ha_cam_done["type"] is FlowResultType.CREATE_ENTRY
+    assert len(entry.subentries) == 2
+
+    # 4. Reconfigure existing RTSP camera subentry
+    with (
+        patch("custom_components.ha_vision.EngineClient", return_value=fake_client),
+        patch("custom_components.ha_vision.panel.async_setup_panel"),
+    ):
+        rec = await entry.start_subentry_reconfigure_flow(hass, rtsp_sub.subentry_id)
+        assert rec["type"] is FlowResultType.FORM
+        assert rec["step_id"] == "rtsp"
+
+        rec_done = await hass.config_entries.subentries.async_configure(
+            rec["flow_id"],
+            {
+                CONF_NAME: "Recepção Principal",
+                CONF_DETECT_URL: "rtsp://10.0.0.10:554/ch2_sub_v2",
+                CONF_FPS: 5.0,
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert rec_done["type"] is FlowResultType.ABORT
+    assert rec_done["reason"] == "reconfigure_successful"
+    updated_sub = entry.subentries[rtsp_sub.subentry_id]
+    assert updated_sub.title == "Recepção Principal"
+    # Stable camera_id preserved across rename!
+    assert updated_sub.data[CONF_CAMERA_ID] == "recepcao_assistencia"
+    assert updated_sub.data[CONF_FPS] == 5.0

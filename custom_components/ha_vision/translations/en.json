@@ -1,0 +1,225 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to HA Vision Engine",
+        "description": "Enter the connection details for your local HA Vision engine container.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "api_key": "API Key (optional)"
+        },
+        "data_description": {
+          "host": "Hostname or IP address of the ha-vision-engine service.",
+          "port": "HTTP/WebSocket port (default: 8765).",
+          "api_key": "Shared secret configured via HA_VISION_API_KEY, if enabled."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure HA Vision Engine",
+        "description": "Update the connection details for your HA Vision engine.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "api_key": "API Key (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the HA Vision engine.",
+      "invalid_auth": "Invalid API key.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This HA Vision engine is already configured.",
+      "reconfigure_successful": "HA Vision engine configuration updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "HA Vision Recognition & Quality Settings",
+        "description": "Tune face recognition thresholds, stillness/quality gates, hardware acceleration, and review queue retention.",
+        "data": {
+          "recognition_threshold": "Recognition threshold",
+          "review_margin": "Review queue margin",
+          "min_face_size": "Minimum face size (px)",
+          "min_sharpness": "Minimum sharpness (Laplacian)",
+          "max_motion": "Maximum face motion (stillness)",
+          "max_yaw": "Maximum head yaw",
+          "max_roll_deg": "Maximum head roll (degrees)",
+          "min_det_score": "Minimum face detection score",
+          "best_shot_window_s": "Best-shot collection window (s)",
+          "recognition_cooldown_s": "Recognition cooldown (s)",
+          "device": "Inference device",
+          "hwaccel": "FFmpeg hardware acceleration",
+          "retention_days": "Review queue retention (days)",
+          "max_review_faces": "Maximum review faces stored"
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "camera": {
+      "entry_type": "Camera",
+      "initiate_flow": {
+        "user": "Add camera",
+        "reconfigure": "Reconfigure camera"
+      },
+      "step": {
+        "user": {
+          "title": "Add Camera",
+          "description": "Choose the camera name and video source.",
+          "data": {
+            "name": "Camera name",
+            "source_type": "Source type"
+          }
+        },
+        "rtsp": {
+          "title": "RTSP Camera Configuration",
+          "description": "Configure the RTSP streams and detection parameters for this camera.",
+          "data": {
+            "name": "Camera name",
+            "detect_url": "Detection stream URL (substream)",
+            "record_url": "High-resolution stream URL (optional, for face recognition)",
+            "fps": "Person detection FPS",
+            "face_fps": "Face recognition FPS",
+            "person_confidence": "Person confidence threshold",
+            "min_frames_on": "Consecutive frames to turn occupancy ON",
+            "off_delay_s": "Occupancy OFF delay (s)",
+            "motion_threshold": "Motion pre-filter threshold",
+            "heartbeat_s": "Idle heartbeat interval (s)"
+          }
+        },
+        "ha_camera": {
+          "title": "Home Assistant Camera Configuration",
+          "description": "Select an existing Home Assistant camera entity and configure detection parameters.",
+          "data": {
+            "name": "Camera name",
+            "camera_entity_id": "Camera entity",
+            "fps": "Person detection FPS",
+            "face_fps": "Face recognition FPS",
+            "person_confidence": "Person confidence threshold",
+            "min_frames_on": "Consecutive frames to turn occupancy ON",
+            "off_delay_s": "Occupancy OFF delay (s)",
+            "motion_threshold": "Motion pre-filter threshold",
+            "heartbeat_s": "Idle heartbeat interval (s)"
+          }
+        }
+      },
+      "error": {
+        "invalid_url": "Enter a valid RTSP or stream URL.",
+        "missing_camera_entity": "Select a Home Assistant camera entity.",
+        "duplicate_camera": "A camera with this name/ID already exists."
+      },
+      "abort": {
+        "reconfigure_successful": "Camera configuration updated."
+      }
+    }
+  },
+  "selector": {
+    "source_type": {
+      "options": {
+        "rtsp": "RTSP URL",
+        "ha_camera": "Home Assistant camera entity"
+      }
+    },
+    "device": {
+      "options": {
+        "AUTO": "Automatic (GPU with CPU fallback)",
+        "GPU": "Intel GPU (OpenVINO)",
+        "CPU": "CPU"
+      }
+    },
+    "hwaccel": {
+      "options": {
+        "none": "Software decode",
+        "vaapi": "VAAPI (Intel hardware decode)"
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "person_occupancy": {
+        "name": "Person occupancy"
+      }
+    },
+    "sensor": {
+      "person_count": {
+        "name": "Person count"
+      },
+      "last_recognized_face": {
+        "name": "Last recognized face"
+      },
+      "last_camera": {
+        "name": "Last camera"
+      }
+    },
+    "image": {
+      "last_person": {
+        "name": "Last person"
+      },
+      "last_face": {
+        "name": "Last face"
+      }
+    },
+    "switch": {
+      "detection": {
+        "name": "Detection"
+      }
+    },
+    "button": {
+      "identify": {
+        "name": "Identify"
+      }
+    }
+  },
+  "services": {
+    "identify": {
+      "name": "Identify who is on camera",
+      "description": "Run on-demand best-shot facial identification on a camera (works even when continuous detection is disabled).",
+      "fields": {
+        "camera": {
+          "name": "Camera",
+          "description": "Camera slug or display name."
+        },
+        "duration_s": {
+          "name": "Capture duration",
+          "description": "Seconds to collect best-shot frames."
+        }
+      }
+    },
+    "capture_sample": {
+      "name": "Capture training sample",
+      "description": "Capture a clear face sample from a camera and add it to a person's profile.",
+      "fields": {
+        "camera": {
+          "name": "Camera",
+          "description": "Camera slug or display name."
+        },
+        "person": {
+          "name": "Person",
+          "description": "Person ID or display name."
+        },
+        "duration_s": {
+          "name": "Capture duration",
+          "description": "Seconds to wait for a clear frontal face."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "camera_not_found": {
+      "message": "Camera '{camera}' was not found in HA Vision."
+    },
+    "person_not_found": {
+      "message": "Person '{person}' was not found in HA Vision."
+    },
+    "engine_unreachable": {
+      "message": "HA Vision engine is currently unreachable."
+    },
+    "engine_error": {
+      "message": "HA Vision engine error: {detail}"
+    }
+  }
+}

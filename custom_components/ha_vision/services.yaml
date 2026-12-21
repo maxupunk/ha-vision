@@ -1,0 +1,48 @@
+identify:
+  target:
+    entity:
+      integration: ha_vision
+    device:
+      integration: ha_vision
+  fields:
+    camera:
+      required: false
+      example: "recepcao_assistencia"
+      selector:
+        text:
+    duration_s:
+      required: false
+      default: 3.0
+      selector:
+        number:
+          min: 0.5
+          max: 15.0
+          step: 0.5
+          unit_of_measurement: "s"
+
+capture_sample:
+  target:
+    entity:
+      integration: ha_vision
+    device:
+      integration: ha_vision
+  fields:
+    camera:
+      required: false
+      example: "recepcao_assistencia"
+      selector:
+        text:
+    person:
+      required: true
+      example: "Maxuel"
+      selector:
+        text:
+    duration_s:
+      required: false
+      default: 3.0
+      selector:
+        number:
+          min: 0.5
+          max: 15.0
+          step: 0.5
+          unit_of_measurement: "s"
