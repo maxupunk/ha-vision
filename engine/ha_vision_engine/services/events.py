@@ -33,6 +33,7 @@ class EngineEventBridge:
         self._state = state_store
         self._ws = ws_hub
         self._get_settings = get_settings
+        self._persons = persons
         self._recorder = face_recorder or FaceObservationRecorder(
             persons=persons,
             faces=faces,
@@ -87,6 +88,22 @@ class EngineEventBridge:
         self._ws.publish_from_thread(obs.to_ws_event())
         if obs.face_id is not None:
             self._ws.publish_from_thread({"type": "faces_changed"})
+
+    def on_attention(self, camera_id: str, match: Match, ts: float) -> None:
+        """Announce that a known person keeps looking at the camera."""
+        person = self._persons.get_person(match.person_id) if match.person_id else None
+        if person is None:
+            return
+        self._ws.publish_from_thread(
+            {
+                "type": "attention",
+                "camera": camera_id,
+                "person_id": person.id,
+                "person": person.name,
+                "confidence": round(float(match.score), 4),
+                "ts": float(ts),
+            }
+        )
 
     def on_camera_status(
         self,

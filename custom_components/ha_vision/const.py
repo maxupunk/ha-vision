@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "ha_vision"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 DEFAULT_PORT = 8765
 CONF_API_KEY = "api_key"
@@ -29,6 +29,7 @@ CONF_MIN_FRAMES_ON = "min_frames_on"
 CONF_OFF_DELAY_S = "off_delay_s"
 CONF_MOTION_THRESHOLD = "motion_threshold"
 CONF_HEARTBEAT_S = "heartbeat_s"
+CONF_ATTENTION = "attention"
 
 # Global VisionSettings keys
 CONF_RECOGNITION_THRESHOLD = "recognition_threshold"
@@ -79,6 +80,7 @@ VALID_HWACCELS = ("none", "vaapi")
 # Home Assistant bus events
 EVENT_PERSON_DETECTED = "ha_vision_person_detected"
 EVENT_FACE_RECOGNIZED = "ha_vision_face_recognized"
+EVENT_ATTENTION = "ha_vision_attention"
 
 # Dispatcher signal format strings
 SIGNAL_CAMERA_STATE = "ha_vision_camera_state_{entry_id}"

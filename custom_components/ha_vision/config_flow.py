@@ -36,6 +36,7 @@ import voluptuous as vol
 from .api import EngineClient, EngineConnectionError, EngineError
 from .const import (
     CONF_API_KEY,
+    CONF_ATTENTION,
     CONF_BEST_SHOT_WINDOW_S,
     CONF_CAMERA_ENTITY_ID,
     CONF_CAMERA_ID,
@@ -128,10 +129,12 @@ def build_camera_subentry_data(
     if reconfigure_subentry is not None:
         camera_id = camera_id_from_subentry(reconfigure_subentry)
         enabled = bool(reconfigure_subentry.data.get(CONF_ENABLED, True))
+        attention = bool(reconfigure_subentry.data.get(CONF_ATTENTION, False))
         exclude_subentry_id: str | None = reconfigure_subentry.subentry_id
     else:
         camera_id = slugify(clean_name)
         enabled = True
+        attention = False
         exclude_subentry_id = None
 
     extra: dict[str, Any] = {}
@@ -174,6 +177,7 @@ def build_camera_subentry_data(
         CONF_NAME: clean_name,
         CONF_SOURCE_TYPE: source_type,
         CONF_ENABLED: enabled,
+        CONF_ATTENTION: attention,
         CONF_FPS: float(user_input.get(CONF_FPS, DEFAULT_FPS)),
         CONF_FACE_FPS: float(user_input.get(CONF_FACE_FPS, DEFAULT_FACE_FPS)),
         CONF_PERSON_CONFIDENCE: float(

@@ -171,6 +171,9 @@
     "switch": {
       "detection": {
         "name": "Detecção"
+      },
+      "attention": {
+        "name": "Detectar olhar"
       }
     },
     "button": {

@@ -7,7 +7,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -669,19 +669,6 @@ def _dict_to_settings(
 
 
 def _dict_to_camera(data: dict[str, Any]) -> CameraConfig:
-    allowed = {
-        "id",
-        "name",
-        "detect_url",
-        "record_url",
-        "fps",
-        "face_fps",
-        "enabled",
-        "person_confidence",
-        "min_frames_on",
-        "off_delay_s",
-        "motion_threshold",
-        "heartbeat_s",
-    }
+    allowed = {field.name for field in fields(CameraConfig)}
     filtered = {k: v for k, v in data.items() if k in allowed}
     return CameraConfig(**filtered)

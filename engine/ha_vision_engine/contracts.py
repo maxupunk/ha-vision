@@ -121,6 +121,7 @@ class CameraConfig:
     off_delay_s: float = 10.0
     motion_threshold: float = 0.02
     heartbeat_s: float = 5.0
+    attention: bool = False
 
 
 @dataclass(frozen=True)
@@ -306,6 +307,8 @@ class VisionEvents(Protocol):
     ) -> None: ...
 
     def on_best_face(self, shot: FaceShot, match: Match) -> None: ...
+
+    def on_attention(self, camera_id: str, match: Match, ts: float) -> None: ...
 
     def on_camera_status(
         self,

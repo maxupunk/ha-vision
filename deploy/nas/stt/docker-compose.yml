@@ -1,0 +1,21 @@
+# Transcrição de voz local para o Home Assistant (Parakeet v3 ajustado para ambientes ruidosos).
+name: stt
+
+services:
+  stt:
+    image: rhasspy/wyoming-whisper:3.13.0
+    container_name: stt
+    restart: unless-stopped
+    command: --language pt --stt-library sherpa
+    ports:
+      # Só o Home Assistant do próprio servidor (network_mode: host) alcança a porta.
+      - "127.0.0.1:10300:10300"
+    volumes:
+      - ./data:/data
+    cpus: 4
+    mem_limit: 4g
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"

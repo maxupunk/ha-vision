@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -264,20 +265,7 @@ class VisionEngine(VisionEngineProtocol):
             worker = self._workers.get(camera_id)
             if cam is None or worker is None:
                 raise KeyError(f"Unknown camera: {camera_id}")
-            self._cameras[camera_id] = CameraConfig(
-                id=cam.id,
-                name=cam.name,
-                detect_url=cam.detect_url,
-                record_url=cam.record_url,
-                fps=cam.fps,
-                face_fps=cam.face_fps,
-                enabled=enabled,
-                person_confidence=cam.person_confidence,
-                min_frames_on=cam.min_frames_on,
-                off_delay_s=cam.off_delay_s,
-                motion_threshold=cam.motion_threshold,
-                heartbeat_s=cam.heartbeat_s,
-            )
+            self._cameras[camera_id] = replace(cam, enabled=enabled)
         worker.set_enabled(enabled)
 
     def identify(

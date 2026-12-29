@@ -71,6 +71,7 @@ class CameraConfigSchema(BaseModel):
     off_delay_s: float = Field(default=10.0, ge=0.0, le=600.0)
     motion_threshold: float = Field(default=0.02, ge=0.0, le=1.0)
     heartbeat_s: float = Field(default=5.0, gt=0.0, le=300.0)
+    attention: bool = False
 
     def to_contract(self) -> CameraConfig:
         """Convert to immutable domain ``CameraConfig``."""

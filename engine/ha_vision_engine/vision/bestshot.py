@@ -32,6 +32,15 @@ class BestShotCandidate:
     quality: FaceQuality
 
 
+@dataclass(frozen=True)
+class FaceObservation:
+    """A tracked face as seen in the latest processed frame."""
+
+    track_id: int
+    quality: FaceQuality
+    aligned_bgr: NDArray[np.uint8]
+
+
 @dataclass
 class _FaceTrack:
     track_id: int
@@ -74,6 +83,7 @@ class BestShotSelector:
         self._stale_timeout_s = max(0.1, float(stale_timeout_s))
         self._tracks: dict[int, _FaceTrack] = {}
         self._next_track_id = 1
+        self._observations: list[FaceObservation] = []
 
     def update_settings(self, settings: VisionSettings) -> None:
         """Apply updated quality and window thresholds."""
@@ -84,9 +94,15 @@ class BestShotSelector:
         """True when at least one track is active and every active track is recognized."""
         return bool(self._tracks) and all(track.recognized for track in self._tracks.values())
 
+    @property
+    def observations(self) -> list[FaceObservation]:
+        """Faces seen in the latest processed frame."""
+        return self._observations
+
     def reset(self) -> None:
         """Clear all active face tracks."""
         self._tracks.clear()
+        self._observations = []
 
     def _association_priority(
         self,
@@ -175,6 +191,7 @@ class BestShotSelector:
         ready: list[BestShotCandidate] = []
         matched_track_ids: set[int] = set()
         active_tracks = list(self._tracks.values())
+        self._observations = []
 
         # Greedy association preferring IoU >= iou_threshold, falling back to center distance
         det_to_track: dict[int, _FaceTrack] = {}
@@ -240,6 +257,8 @@ class BestShotSelector:
                 track.last_landmarks = det.landmarks.copy()
                 track.last_aligned_gray = aligned_gray
                 track.candidate_count += 1
+
+            self._observations.append(FaceObservation(track.track_id, quality, aligned_bgr))
 
             if not track.recognized and quality.passed:
                 candidate = BestShotCandidate(

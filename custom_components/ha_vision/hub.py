@@ -20,6 +20,7 @@ from .api import EngineClient, EngineConnectionError, EngineError
 from .const import (
     CAMERA_STATUS_DISABLED,
     CAMERA_UNAVAILABLE_STATUSES,
+    CONF_ATTENTION,
     CONF_CAMERA_ENTITY_ID,
     CONF_CAMERA_ID,
     CONF_DETECT_URL,
@@ -41,6 +42,7 @@ from .const import (
     DEFAULT_OFF_DELAY_S,
     DEFAULT_PERSON_CONFIDENCE,
     DOMAIN,
+    EVENT_ATTENTION,
     EVENT_FACE_RECOGNIZED,
     EVENT_PERSON_DETECTED,
     SOURCE_TYPE_HA_CAMERA,
@@ -317,6 +319,7 @@ class HaVisionHub:
                         data.get(CONF_MOTION_THRESHOLD, DEFAULT_MOTION_THRESHOLD)
                     ),
                     heartbeat_s=float(data.get(CONF_HEARTBEAT_S, DEFAULT_HEARTBEAT_S)),
+                    attention=bool(data.get(CONF_ATTENTION, False)),
                 )
             )
 
@@ -472,12 +475,12 @@ class HaVisionHub:
         finally:
             self._ha_camera_refresh_tasks.pop(camera_id, None)
 
-    def _persist_camera_enabled(self, camera_id: str, enabled: bool) -> None:
-        """Persist CONF_ENABLED into the camera ConfigSubentry without reloading."""
+    def _persist_camera_option(self, camera_id: str, key: str, value: bool) -> None:
+        """Persist a toggle into the camera ConfigSubentry without reloading."""
         subentry = self.get_camera_subentries().get(camera_id)
-        if subentry is None or subentry.data.get(CONF_ENABLED) is enabled:
+        if subentry is None or subentry.data.get(key) is value:
             return
-        updated_data = {**subentry.data, CONF_ENABLED: enabled}
+        updated_data = {**subentry.data, key: value}
         has_listener = bool(self.entry.update_listeners)
         if has_listener:
             suppress_next_reload(self.hass, self.entry_id)
@@ -490,17 +493,30 @@ class HaVisionHub:
         except Exception:  # noqa: BLE001
             if has_listener:
                 cancel_reload_suppression(self.hass, self.entry_id)
-            _LOGGER.debug(
-                "Could not persist enabled state for camera %s", camera_id, exc_info=True
-            )
+            _LOGGER.debug("Could not persist %s for camera %s", key, camera_id, exc_info=True)
             return
         if has_listener and not changed:
             cancel_reload_suppression(self.hass, self.entry_id)
 
+    def is_attention_enabled(self, camera_id: str) -> bool:
+        """Return True when the camera reports known people who keep looking at it."""
+        subentry = self.get_camera_subentries().get(camera_id)
+        return subentry is not None and bool(subentry.data.get(CONF_ATTENTION, False))
+
+    async def async_set_camera_attention(self, camera_id: str, enabled: bool) -> None:
+        """Toggle gaze detection, which the engine applies without restarting the camera."""
+        previous = self.is_attention_enabled(camera_id)
+        self._persist_camera_option(camera_id, CONF_ATTENTION, enabled)
+        try:
+            await self.async_push_config()
+        except EngineConnectionError, EngineError:
+            self._persist_camera_option(camera_id, CONF_ATTENTION, previous)
+            raise
+
     async def async_set_camera_enabled(self, camera_id: str, enabled: bool) -> None:
         """Toggle camera enabled state on engine, persist to subentry, and update local cache."""
         await self.client.set_camera_enabled(camera_id, enabled)
-        self._persist_camera_enabled(camera_id, enabled)
+        self._persist_camera_option(camera_id, CONF_ENABLED, enabled)
         state = self.get_camera_state(camera_id)
         state.enabled = enabled
         if not enabled:
@@ -637,6 +653,22 @@ class HaVisionHub:
                 },
             )
             async_dispatcher_send(self.hass, signal_camera_state(self.entry_id), camera_id)
+            return
+
+        if msg_type == "attention":
+            camera_id = msg.get("camera")
+            if not isinstance(camera_id, str):
+                return
+            self.hass.bus.async_fire(
+                EVENT_ATTENTION,
+                {
+                    "camera": camera_id,
+                    "person_id": msg.get("person_id"),
+                    "person": msg.get("person"),
+                    "confidence": msg.get("confidence"),
+                    "timestamp": msg.get("ts"),
+                },
+            )
             return
 
         if msg_type == "camera_status":

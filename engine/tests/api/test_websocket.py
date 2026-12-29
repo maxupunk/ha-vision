@@ -166,3 +166,29 @@ async def test_ws_hub_broadcast_is_concurrent_and_evicts_timed_out_clients() -> 
     assert healthy.sent[-1] == {"type": "faces_changed"}
     assert stuck.closed is True
     assert hub.connection_count == 1
+
+
+def test_attention_event_and_camera_option(
+    api_env: tuple[TestClient, FakeVisionEngine, FaceIndex, FastAPI],
+) -> None:
+    client, engine, _, _ = api_env
+    camera = {"id": "lab", "name": "Lab", "detect_url": "rtsp://192.0.2.1/sub", "attention": True}
+    client.put("/api/config", json={"settings": {}, "cameras": [camera]})
+    assert engine.cameras[0].attention is True
+    # The option survives a detection toggle, which reads the stored configuration.
+    client.patch("/api/cameras/lab", json={"enabled": False})
+    assert client.get("/api/config").json()["cameras"][0]["attention"] is True
+
+    person_id = client.post("/api/persons", json={"name": "Ana"}).json()["id"]
+    with client.websocket_connect("/api/ws") as ws:
+        ws.receive_json()
+        engine.events.on_attention("lab", Match(person_id="removed", score=0.9), 1.0)
+        engine.events.on_attention("lab", Match(person_id=person_id, score=0.81234), 2.0)
+        assert ws.receive_json() == {
+            "type": "attention",
+            "camera": "lab",
+            "person_id": person_id,
+            "person": "Ana",
+            "confidence": 0.8123,
+            "ts": 2.0,
+        }

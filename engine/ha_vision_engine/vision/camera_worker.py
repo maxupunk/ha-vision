@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +20,7 @@ from ha_vision_engine.contracts import (
     VisionEvents,
     VisionSettings,
 )
+from ha_vision_engine.vision.attention import AttentionTracker
 from ha_vision_engine.vision.bestshot import (
     BestShotCandidate,
     BestShotSelector,
@@ -44,6 +46,7 @@ RECORD_STREAM_TAIL_S = 5.0
 RECORD_STREAM_WARMUP_S = 0.5
 SNAPSHOT_CACHE_TTL_S = 1.0
 RECOGNIZED_FACE_INTERVAL_S = 1.0
+ATTENTION_FACE_INTERVAL_S = 0.4
 RECORD_BURST_MAX_S = 20.0
 RECORD_RECOGNIZED_GRACE_S = 2.0
 RECORD_RECHECK_INTERVAL_S = 60.0
@@ -219,6 +222,7 @@ class CameraWorker:
             off_delay_s=config.off_delay_s,
         )
         self._best_shot = BestShotSelector(settings)
+        self._attention = AttentionTracker()
         self._cooldown = RecognitionCooldown(settings.recognition_cooldown_s)
         self._burst = RecordBurstController(
             burst_max_s=record_burst_max_s,
@@ -270,6 +274,7 @@ class CameraWorker:
                 self._occupancy.reset()
                 self._motion.reset()
                 self._best_shot.reset()
+                self._attention.reset()
                 self._burst.reset()
                 self._face_active = False
                 self._off_ts = None
@@ -359,20 +364,7 @@ class CameraWorker:
         with self._lock:
             if self._config.enabled == enabled:
                 return
-            self._config = CameraConfig(
-                id=self._config.id,
-                name=self._config.name,
-                detect_url=self._config.detect_url,
-                record_url=self._config.record_url,
-                fps=self._config.fps,
-                face_fps=self._config.face_fps,
-                enabled=enabled,
-                person_confidence=self._config.person_confidence,
-                min_frames_on=self._config.min_frames_on,
-                off_delay_s=self._config.off_delay_s,
-                motion_threshold=self._config.motion_threshold,
-                heartbeat_s=self._config.heartbeat_s,
-            )
+            self._config = replace(self._config, enabled=enabled)
 
         if enabled:
             self.start()
@@ -383,6 +375,7 @@ class CameraWorker:
                 self._motion.reset()
                 self._occupancy.reset()
                 self._best_shot.reset()
+                self._attention.reset()
                 self._burst.reset()
                 self._face_active = False
                 self._off_ts = None
@@ -541,10 +534,13 @@ class CameraWorker:
                 logger.exception("Error finalizing best face shot for camera %s", cam_id)
 
     def _should_run_face_inference(self, frame_ts: float) -> bool:
-        """Throttle continuous face detection to ~1 Hz once all active tracks are recognized."""
-        if self._recognized_face_interval_s <= 0.0:
-            return True
+        """Throttle face detection once all tracks are recognized (less if watching for gaze)."""
         with self._lock:
+            interval_s = self._recognized_face_interval_s
+            if self._config.attention:
+                interval_s = min(interval_s, ATTENTION_FACE_INTERVAL_S)
+            if interval_s <= 0.0:
+                return True
             if not (self._occupancy.occupied and self._best_shot.all_tracks_recognized):
                 return True
             last_mono = self._last_face_infer_mono
@@ -553,7 +549,7 @@ class CameraWorker:
             return True
         elapsed_mono = time.monotonic() - last_mono
         elapsed_ts = (frame_ts - last_ts) if last_ts is not None else 0.0
-        return max(elapsed_mono, elapsed_ts) >= self._recognized_face_interval_s
+        return max(elapsed_mono, elapsed_ts) >= interval_s
 
     def _process_face_frame(
         self,
@@ -574,6 +570,29 @@ class CameraWorker:
         with self._lock:
             ready = self._best_shot.process_frame(frame_bgr, detections, ts, mono_ts=mono_ts)
         self._finalize_candidates(ready, mono_ts=mono_ts)
+        self._check_attention(ts, mono_ts=mono_ts)
+
+    def _check_attention(self, ts: float, *, mono_ts: float | None) -> None:
+        """Report known people who keep looking at the camera."""
+        with self._lock:
+            if not self._config.attention:
+                self._attention.reset()
+                return
+            faces = {face.track_id: face for face in self._best_shot.observations}
+            due = self._attention.update(
+                ((face.track_id, face.quality) for face in faces.values()),
+                self._settings,
+                ts if mono_ts is None else mono_ts,
+            )
+        for track_id in due:
+            try:
+                match = self._matcher.match(self._inference.embed_face(faces[track_id].aligned_bgr))
+                if match.person_id is None:
+                    continue
+                self._attention.confirm(track_id)
+                self._events.on_attention(self._config.id, match, ts)
+            except Exception:
+                logger.exception("Error checking attention for camera %s", self._config.id)
 
     def _run_loop(self) -> None:
         with self._lock:
@@ -640,7 +659,7 @@ class CameraWorker:
                                 person_count=occ.person_count,
                                 turned_on=occ.turned_on,
                                 now=burst_ts,
-                            )
+                            ) or (cfg.attention and occ.occupancy)
                         if occ.changed:
                             self._emit_state(occ.occupancy, occ.person_count, frame_ts)
                         if (
@@ -684,6 +703,7 @@ class CameraWorker:
                         with self._lock:
                             close_burst = (
                                 self._occupancy.occupied
+                                and not self._config.attention
                                 and self._burst.should_close_burst(
                                     all_tracks_recognized=self._best_shot.all_tracks_recognized,
                                     now=rec_burst_ts,

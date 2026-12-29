@@ -42,3 +42,11 @@ curl -fsS http://127.0.0.1:8765/api/health
 ## Atualizar o componente do Home Assistant
 
 Copiar `custom_components/ha_vision/` (sem `__pycache__`) para `/volume3/docker/homeassistant/custom_components/ha_vision/` e reiniciar o Home Assistant.
+
+## Transcrição de voz local (`stt`)
+
+Servidor [Wyoming](https://www.home-assistant.io/integrations/wyoming/) com o Parakeet v3, usado pelos comandos de voz. Ocupa cerca de 1,5 GB de memória e 1 GB em disco.
+
+1. Copiar [stt/docker-compose.yml](./stt/docker-compose.yml) para `/volume3/docker/stt/`.
+2. No NAS: `cd /volume3/docker/stt && mkdir -p data && sudo -n /usr/local/bin/docker-compose up -d`. A primeira partida baixa o modelo.
+3. No Home Assistant, adicionar **Wyoming Protocol** com host `127.0.0.1` e porta `10300`.

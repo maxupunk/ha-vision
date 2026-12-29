@@ -273,6 +273,7 @@ class CameraConfig:
     off_delay_s: float = DEFAULT_OFF_DELAY_S
     motion_threshold: float = DEFAULT_MOTION_THRESHOLD
     heartbeat_s: float = DEFAULT_HEARTBEAT_S
+    attention: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CameraConfig:
@@ -290,6 +291,7 @@ class CameraConfig:
             off_delay_s=float(data.get("off_delay_s", DEFAULT_OFF_DELAY_S)),
             motion_threshold=float(data.get("motion_threshold", DEFAULT_MOTION_THRESHOLD)),
             heartbeat_s=float(data.get("heartbeat_s", DEFAULT_HEARTBEAT_S)),
+            attention=bool(data.get("attention", False)),
         )
 
     def to_dict(self) -> dict[str, Any]:

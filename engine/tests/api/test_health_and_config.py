@@ -44,7 +44,7 @@ def test_health_endpoint_returns_expected_fields(
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["version"] == "0.3.0"
+    assert body["version"] == "0.4.0"
     assert body["device"] == engine.device
     assert body["models_loaded"] is True
     assert body["cameras_count"] == 0

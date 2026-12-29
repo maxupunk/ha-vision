@@ -35,6 +35,9 @@
           "on": "mdi:eye",
           "off": "mdi:eye-off"
         }
+      },
+      "attention": {
+        "default": "mdi:face-man-shimmer"
       }
     },
     "button": {

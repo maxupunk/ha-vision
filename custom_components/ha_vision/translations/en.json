@@ -171,6 +171,9 @@
     "switch": {
       "detection": {
         "name": "Detection"
+      },
+      "attention": {
+        "name": "Gaze detection"
       }
     },
     "button": {
