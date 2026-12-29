@@ -12,7 +12,8 @@ services:
       - "127.0.0.1:10300:10300"
     volumes:
       - ./data:/data
-    cpus: 4
+    # O kernel do Synology não aceita `cpus`; cpuset reserva 4 dos 6 núcleos.
+    cpuset: "0-3"
     mem_limit: 4g
     logging:
       driver: "json-file"
