@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
@@ -11,7 +12,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_NAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import slugify
 
@@ -50,6 +51,7 @@ from .const import (
     signal_persons_changed,
 )
 from .models import CameraConfig, CameraState, EngineConfig, LastFace, Person, VisionSettings
+from .nvr_access import apply_shared_credentials, async_track_shared_credentials
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,6 +150,7 @@ class HaVisionHub:
         self._ha_camera_retry_task: asyncio.Task[None] | None = None
         self._ha_camera_refresh_last_ts: dict[str, float] = {}
         self._ha_camera_refresh_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pushed_stream_urls: dict[str, tuple[str, str | None]] = {}
 
     @property
     def entry_id(self) -> str:
@@ -240,6 +243,15 @@ class HaVisionHub:
                 self.person_last_camera.pop(pid, None)
         return persons
 
+    def _rtsp_urls(self, data: Mapping[str, Any]) -> tuple[str, str | None]:
+        """Return the detect and record URLs of an RTSP camera with the shared NVR login."""
+        detect_url = str(data.get(CONF_DETECT_URL, "")).strip()
+        record_url = str(data.get(CONF_RECORD_URL) or "").strip()
+        return (
+            apply_shared_credentials(self.hass, detect_url),
+            apply_shared_credentials(self.hass, record_url) or None,
+        )
+
     async def async_build_engine_config(
         self,
         *,
@@ -275,9 +287,7 @@ class HaVisionHub:
                     continue
                 resolved_ha_urls[cam_id] = detect_url
             else:
-                detect_url = str(data.get(CONF_DETECT_URL, "")).strip()
-                raw_record = data.get(CONF_RECORD_URL)
-                record_url = str(raw_record).strip() if raw_record else None
+                detect_url, record_url = self._rtsp_urls(data)
                 if not detect_url:
                     _LOGGER.warning("Skipping camera %s (%s): empty detect_url", name, cam_id)
                     continue
@@ -322,6 +332,9 @@ class HaVisionHub:
         """Build and push full configuration to the engine."""
         config = await self.async_build_engine_config(prefetched_ha_urls=prefetched_ha_urls)
         saved = await self.client.put_config(config)
+        self._pushed_stream_urls = {
+            cam.id: (cam.detect_url, cam.record_url) for cam in config.cameras
+        }
 
         # Ensure camera cache contains all pushed cameras and drops removed ones.
         configured_ids = {cam.id for cam in config.cameras}
@@ -340,6 +353,26 @@ class HaVisionHub:
 
         async_dispatcher_send(self.hass, signal_camera_state(self.entry_id))
         return saved
+
+    @callback
+    def async_shared_credentials_changed(self) -> None:
+        """Reload to push the configuration again if the shared NVR login changed any stream URL."""
+        subentries = self.get_camera_subentries()
+        if any(
+            self._rtsp_urls(subentries[cam_id].data) != urls
+            for cam_id, urls in self._pushed_stream_urls.items()
+            if cam_id in subentries
+            and subentries[cam_id].data.get(CONF_SOURCE_TYPE) != SOURCE_TYPE_HA_CAMERA
+        ):
+            # Reloading reuses the setup retries if the engine is unreachable right now.
+            self.hass.config_entries.async_schedule_reload(self.entry_id)
+
+    @callback
+    def async_track_shared_credentials(self) -> None:
+        """Follow changes to the NVR login while the entry is loaded."""
+        self.entry.async_on_unload(
+            async_track_shared_credentials(self.hass, self.async_shared_credentials_changed)
+        )
 
     def _schedule_ha_camera_retry(self) -> None:
         """Schedule bounded background retries for unresolved HA camera stream sources."""

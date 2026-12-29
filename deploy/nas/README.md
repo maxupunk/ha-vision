@@ -17,6 +17,7 @@ Notas rápidas para manter e atualizar o `ha-vision-engine` no NAS Synology (`10
 ## Rede e segurança
 
 - A porta `8765` é exposta apenas em `127.0.0.1:8765` (acessível somente localmente pelo container `homeassistant` em `network_mode: host`, sem expor a API na rede).
+- Com a integração XM NVR configurada para o mesmo gravador, o login dela substitui o das URLs e `HA_VISION_NVR_PASSWORD` deixa de ser usado.
 - As URLs RTSP configuradas no Home Assistant usam o placeholder `{HA_VISION_NVR_PASSWORD}`, expandido apenas em tempo de execução pelo `ha-vision-engine` a partir do `.env` local.
 - O grupo `937` (`videodriver`) concede acesso a `/dev/dri/renderD128` para aceleração Intel VAAPI / OpenVINO GPU.
 

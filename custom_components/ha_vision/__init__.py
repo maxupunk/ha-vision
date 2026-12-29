@@ -76,6 +76,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaVisionConfigEntry) -> 
 
     await hub.async_start()
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    hub.async_track_shared_credentials()
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
