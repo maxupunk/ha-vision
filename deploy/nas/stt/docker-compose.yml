@@ -1,4 +1,4 @@
-# Transcrição de voz local para o Home Assistant (Parakeet v3 ajustado para ambientes ruidosos).
+# Fala local para o Home Assistant: transcrição (Parakeet v3 ajustado para ambientes ruidosos).
 name: stt
 
 services:
@@ -15,6 +15,24 @@ services:
     # O kernel do Synology não aceita `cpus`; cpuset reserva 4 dos 6 núcleos.
     cpuset: "0-3"
     mem_limit: 4g
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
+
+  # Voz das respostas, também local: não depende da cota diária de serviços na nuvem.
+  tts:
+    image: rhasspy/wyoming-piper:2.5.7
+    container_name: tts
+    restart: unless-stopped
+    command: --voice pt_BR-faber-medium
+    ports:
+      - "127.0.0.1:10200:10200"
+    volumes:
+      - ./tts-data:/data
+    cpuset: "0-3"
+    mem_limit: 1g
     logging:
       driver: "json-file"
       options:
