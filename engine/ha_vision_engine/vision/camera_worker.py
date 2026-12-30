@@ -581,7 +581,6 @@ class CameraWorker:
             faces = {face.track_id: face for face in self._best_shot.observations}
             due = self._attention.update(
                 ((face.track_id, face.quality) for face in faces.values()),
-                self._settings,
                 ts if mono_ts is None else mono_ts,
             )
         for track_id in due:

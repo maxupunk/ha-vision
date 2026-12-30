@@ -131,7 +131,7 @@ O nome falado pode corresponder ao **nome da câmera**, ao **slug** ou à **áre
 | `image.<cam>_last_person` | Último snapshot com pessoa detectada |
 | `image.<cam>_last_face` | Último recorte facial detectado |
 | `switch.<cam>_detection` | Liga/desliga a detecção contínua da câmera |
-| `switch.<cam>_attention` | Detectar olhar: avisa quando alguém conhecido olha para a câmera por 2 segundos. Vem desligado, porque mantém o vídeo principal aberto enquanto houver alguém |
+| `switch.<cam>_attention` | Detectar olhar: avisa quando alguém conhecido olha de frente para a câmera por 1 segundo. Vem desligado, porque mantém o vídeo principal aberto enquanto houver alguém |
 | `button.<cam>_identify` | Dispara identificação sob demanda na câmera |
 | `sensor.<pessoa>_last_camera` | Última câmera onde a pessoa foi vista (criado dinamicamente por pessoa) |
 
@@ -139,7 +139,7 @@ O nome falado pode corresponder ao **nome da câmera**, ao **slug** ou à **áre
 - `ha_vision_person_detected`: disparado ao detectar pessoas (`camera`, `count`, `timestamp`).
 - `ha_vision_face_recognized`: disparado ao reconhecer um rosto (`camera`, `person`, `person_id`, `confidence`, `known`, `face_id`, `timestamp`).
 
-- `ha_vision_attention`: disparado quando alguém conhecido olha para a câmera por 2 segundos, com **Detectar olhar** ligado (`camera`, `person`, `person_id`, `confidence`, `timestamp`). Só dispara de novo depois que a pessoa desviar o olhar.
+- `ha_vision_attention`: disparado quando alguém conhecido olha de frente para a câmera por 1 segundo, com **Detectar olhar** ligado (`camera`, `person`, `person_id`, `confidence`, `timestamp`). Só dispara de novo depois que a pessoa desviar o olhar.
 
 ### Exemplo 1 — Automação com `ha_vision.identify` (resposta estruturada)
 

@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from ha_vision_engine.contracts import FaceQuality, VisionSettings
+from ha_vision_engine.contracts import FaceQuality
+
+# Faces the detector is not sure about; blur and motion do not matter to tell a gaze.
+_UNRELIABLE = frozenset({"not_frontal", "too_small", "low_confidence"})
 
 
 @dataclass
@@ -22,20 +25,24 @@ class AttentionTracker:
     ``update`` returns the tracks whose identity should be checked now. Call ``confirm`` when
     the person is known; otherwise the track is offered again after ``retry_s`` while the gaze
     lasts. Looking away for longer than ``gap_s`` ends the gaze and re-arms the track.
+    ``max_yaw`` and ``max_pitch`` are stricter than the recognition ones: a face turned aside or
+    down to a workbench can be recognized, but is not looking at the camera.
     """
 
     def __init__(
         self,
         *,
-        hold_s: float = 2.0,
+        hold_s: float = 1.0,
         gap_s: float = 0.8,
         retry_s: float = 1.0,
-        max_yaw: float = 0.20,
+        max_yaw: float = 0.12,
+        max_pitch: float = 0.15,
     ) -> None:
         self._hold_s = hold_s
         self._gap_s = gap_s
         self._retry_s = retry_s
         self._max_yaw = max_yaw
+        self._max_pitch = max_pitch
         self._gazes: dict[int, _Gaze] = {}
 
     def reset(self) -> None:
@@ -47,16 +54,11 @@ class AttentionTracker:
         if (gaze := self._gazes.get(track_id)) is not None:
             gaze.confirmed = True
 
-    def update(
-        self,
-        faces: Iterable[tuple[int, FaceQuality]],
-        settings: VisionSettings,
-        now: float,
-    ) -> list[int]:
+    def update(self, faces: Iterable[tuple[int, FaceQuality]], now: float) -> list[int]:
         """Register the faces of one frame and return the tracks due for identification."""
         due: list[int] = []
         for track_id, quality in faces:
-            if not self._is_looking(quality, settings):
+            if not self._is_looking(quality):
                 continue
             gaze = self._gazes.get(track_id)
             if gaze is None or now - gaze.last_seen > self._gap_s:
@@ -75,9 +77,9 @@ class AttentionTracker:
         }
         return due
 
-    def _is_looking(self, quality: FaceQuality, settings: VisionSettings) -> bool:
-        """Frontal enough to be looking at the lens; blur and motion are not relevant here."""
+    def _is_looking(self, quality: FaceQuality) -> bool:
         return (
-            not {"not_frontal", "too_small", "low_confidence"} & set(quality.reasons)
-            and quality.yaw <= min(self._max_yaw, settings.max_yaw)
+            _UNRELIABLE.isdisjoint(quality.reasons)
+            and quality.yaw <= self._max_yaw
+            and quality.pitch <= self._max_pitch
         )

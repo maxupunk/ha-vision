@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "ha_vision"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 DEFAULT_PORT = 8765
 CONF_API_KEY = "api_key"

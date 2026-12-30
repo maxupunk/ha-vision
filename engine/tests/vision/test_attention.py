@@ -23,9 +23,10 @@ from tests.vision.fakes import (
     make_unit_embedding,
 )
 
-SETTINGS = VisionSettings()
 LOOKING = make_quality(yaw=0.05)
 AWAY = make_quality(yaw=0.30)
+# Measured in a real room: talking to someone, half turned and looking down.
+HALF_TURNED = make_quality(yaw=0.1754, pitch=0.2153)
 
 
 def feed(tracker: AttentionTracker, quality, start: float, end: float, step: float = 0.4):
@@ -33,39 +34,46 @@ def feed(tracker: AttentionTracker, quality, start: float, end: float, step: flo
     return [
         round(float(now), 1)
         for now in np.arange(start, end + 1e-6, step)
-        if tracker.update([(1, quality)], SETTINGS, float(now))
+        if tracker.update([(1, quality)], float(now))
     ]
 
 
 def test_gaze_must_be_held_and_is_reported_once_when_confirmed() -> None:
     tracker = AttentionTracker()
-    assert feed(tracker, LOOKING, 0.0, 1.6) == []
-    assert feed(tracker, LOOKING, 2.0, 2.0) == [2.0]
+    assert feed(tracker, LOOKING, 0.0, 0.8) == []
+    assert feed(tracker, LOOKING, 1.2, 1.2) == [1.2]
     tracker.confirm(1)
-    assert feed(tracker, LOOKING, 2.4, 10.0) == []
+    assert feed(tracker, LOOKING, 1.6, 10.0) == []
     # Looking away re-arms it.
     assert feed(tracker, AWAY, 10.4, 11.6) == []
-    assert feed(tracker, LOOKING, 12.0, 14.0) == [14.0]
+    assert feed(tracker, LOOKING, 12.0, 13.2) == [13.2]
 
 
 def test_unconfirmed_gaze_is_offered_again_and_short_glances_do_not_add_up() -> None:
     tracker = AttentionTracker()
-    assert feed(tracker, LOOKING, 0.0, 4.4) == [2.0, 3.2, 4.4]
+    assert feed(tracker, LOOKING, 0.0, 3.6) == [1.2, 2.4, 3.6]
     tracker.reset()
     for start in (10.0, 13.0, 16.0):
-        assert feed(tracker, LOOKING, start, start + 1.2) == []
+        assert feed(tracker, LOOKING, start, start + 0.8) == []
 
 
 def test_blur_and_motion_do_not_break_the_gaze() -> None:
     tracker = AttentionTracker()
-    assert feed(tracker, LOOKING, 0.0, 0.8) == []
+    assert feed(tracker, LOOKING, 0.0, 0.4) == []
     blurred = make_quality(passed=False, reasons=("blurry", "moving"))
-    assert feed(tracker, blurred, 1.2, 2.0) == [2.0]
+    assert feed(tracker, blurred, 0.8, 1.2) == [1.2]
 
 
 @pytest.mark.parametrize("reason", ["not_frontal", "too_small", "low_confidence"])
 def test_unreliable_faces_are_ignored(reason: str) -> None:
     quality = make_quality(passed=False, reasons=(reason,))
+    assert feed(AttentionTracker(), quality, 0.0, 5.0) == []
+
+
+@pytest.mark.parametrize(
+    "quality", [HALF_TURNED, make_quality(yaw=0.15), make_quality(yaw=0.05, pitch=0.20)]
+)
+def test_faces_turned_aside_or_down_are_not_looking(quality) -> None:
     assert feed(AttentionTracker(), quality, 0.0, 5.0) == []
 
 
@@ -127,7 +135,7 @@ def test_worker_reports_known_people_and_keeps_the_stream_open(
         if expected:
             camera_id, match, ts = events.attentions[0]
             assert (camera_id, match.person_id) == ("lab", "maxuel")
-            assert 12.0 <= ts <= 13.5
+            assert 11.0 <= ts <= 12.5
         # Toggling detection keeps the option.
         engine.set_enabled("lab", False)
         assert engine._cameras["lab"].attention is attention
