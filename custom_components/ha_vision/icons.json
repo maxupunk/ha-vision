@@ -52,6 +52,9 @@
     },
     "capture_sample": {
       "service": "mdi:camera-account"
+    },
+    "label_gaze": {
+      "service": "mdi:face-man-shimmer"
     }
   }
 }

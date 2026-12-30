@@ -256,7 +256,7 @@ class RecordingEvents(VisionEvents):
         self.states: list[RecordedState] = []
         self.person_detected: list[RecordedPersonDetected] = []
         self.best_faces: list[tuple[FaceShot, Match]] = []
-        self.attentions: list[tuple[str, Match, float]] = []
+        self.attentions: list[tuple[FaceShot, Match]] = []
         self.statuses: list[RecordedStatus] = []
 
     def on_state(self, camera_id: str, occupancy: bool, person_count: int, ts: float) -> None:
@@ -279,9 +279,9 @@ class RecordingEvents(VisionEvents):
         with self._lock:
             self.best_faces.append((shot, match))
 
-    def on_attention(self, camera_id: str, match: Match, ts: float) -> None:
+    def on_attention(self, shot: FaceShot, match: Match) -> None:
         with self._lock:
-            self.attentions.append((camera_id, match, ts))
+            self.attentions.append((shot, match))
 
     def on_camera_status(
         self,

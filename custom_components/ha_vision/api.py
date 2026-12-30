@@ -238,6 +238,14 @@ class EngineClient:
         )
         return FaceSample.from_dict(data)
 
+    async def label_gaze(self, camera_id: str, ts: float, intended: bool) -> None:
+        """Tell the engine whether a reported gaze was really meant for the camera."""
+        await self._request_json(
+            "POST",
+            f"/api/cameras/{quote(camera_id, safe='')}/gaze_label",
+            json_body={"ts": ts, "intended": intended},
+        )
+
     async def get_camera_image(
         self,
         camera_id: str,

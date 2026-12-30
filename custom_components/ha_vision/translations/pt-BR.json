@@ -214,6 +214,24 @@
           "description": "Segundos aguardando um rosto frontal nítido."
         }
       }
+    },
+    "label_gaze": {
+      "name": "Classificar detecção de olhar",
+      "description": "Informa se um olhar detectado era mesmo para a câmera. A foto e os ângulos do rosto ficam guardados para ajustar a detecção.",
+      "fields": {
+        "camera": {
+          "name": "Câmera",
+          "description": "Identificador (slug) ou nome da câmera."
+        },
+        "timestamp": {
+          "name": "Momento",
+          "description": "O timestamp do evento ha_vision_attention."
+        },
+        "intended": {
+          "name": "Intencional",
+          "description": "Ligado se a pessoa falava com a câmera; desligado se foi engano."
+        }
+      }
     }
   },
   "exceptions": {

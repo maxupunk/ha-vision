@@ -181,7 +181,21 @@ data:
   duration_s: 3.0
 ```
 
-### Exemplo 3 — Cartão rápido no Dashboard Lovelace
+### Exemplo 3 — Classificar um olhar detectado (`ha_vision.label_gaze`)
+
+```yaml
+action: ha_vision.label_gaze
+data:
+  camera: "{{ trigger.event.data.camera }}"
+  timestamp: "{{ trigger.event.data.timestamp }}"
+  intended: false  # não era para a câmera
+```
+
+A foto e os ângulos do rosto ficam em `data/gaze/intended` ou `data/gaze/unintended`, no motor, para
+ajustar a detecção depois. São guardados os 300 mais recentes de cada tipo; olhares não classificados
+não são gravados. O blueprint **Comando de voz pela câmera** do XM NVR faz isso sozinho.
+
+### Exemplo 4 — Cartão rápido no Dashboard Lovelace
 
 ```yaml
 type: entities

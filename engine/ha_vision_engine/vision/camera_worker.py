@@ -24,6 +24,7 @@ from ha_vision_engine.vision.attention import AttentionTracker
 from ha_vision_engine.vision.bestshot import (
     BestShotCandidate,
     BestShotSelector,
+    FaceObservation,
     RecognitionCooldown,
 )
 from ha_vision_engine.vision.geometry import (
@@ -517,21 +518,29 @@ class CameraWorker:
                     )
                 if not should_emit:
                     continue
-                crop_bgr = crop_face_with_margin(cand.frame_bgr, cand.bbox)
-                shot = FaceShot(
-                    camera_id=cam_id,
-                    ts=cand.ts,
-                    crop_jpeg=encode_jpeg(crop_bgr, quality=90),
-                    snapshot_jpeg=encode_snapshot_jpeg(cand.frame_bgr, quality=85),
-                    embedding=embedding,
-                    quality=cand.quality,
-                    bbox=cand.bbox,
-                )
+                shot = self._make_shot(cand, cand.frame_bgr, cand.ts, embedding)
                 self._events.on_best_face(shot, match)
                 with self._lock:
                     self._burst.on_face_finalized()
             except Exception:
                 logger.exception("Error finalizing best face shot for camera %s", cam_id)
+
+    def _make_shot(
+        self,
+        face: BestShotCandidate | FaceObservation,
+        frame_bgr: NDArray[np.uint8],
+        ts: float,
+        embedding: NDArray[np.float32],
+    ) -> FaceShot:
+        return FaceShot(
+            camera_id=self._config.id,
+            ts=ts,
+            crop_jpeg=encode_jpeg(crop_face_with_margin(frame_bgr, face.bbox), quality=90),
+            snapshot_jpeg=encode_snapshot_jpeg(frame_bgr, quality=85),
+            embedding=embedding,
+            quality=face.quality,
+            bbox=face.bbox,
+        )
 
     def _should_run_face_inference(self, frame_ts: float) -> bool:
         """Throttle face detection once all tracks are recognized (less if watching for gaze)."""
@@ -570,9 +579,11 @@ class CameraWorker:
         with self._lock:
             ready = self._best_shot.process_frame(frame_bgr, detections, ts, mono_ts=mono_ts)
         self._finalize_candidates(ready, mono_ts=mono_ts)
-        self._check_attention(ts, mono_ts=mono_ts)
+        self._check_attention(frame_bgr, ts, mono_ts=mono_ts)
 
-    def _check_attention(self, ts: float, *, mono_ts: float | None) -> None:
+    def _check_attention(
+        self, frame_bgr: NDArray[np.uint8], ts: float, *, mono_ts: float | None
+    ) -> None:
         """Report known people who keep looking at the camera."""
         with self._lock:
             if not self._config.attention:
@@ -585,11 +596,14 @@ class CameraWorker:
             )
         for track_id in due:
             try:
-                match = self._matcher.match(self._inference.embed_face(faces[track_id].aligned_bgr))
+                face = faces[track_id]
+                embedding = self._inference.embed_face(face.aligned_bgr)
+                match = self._matcher.match(embedding)
                 if match.person_id is None:
                     continue
                 self._attention.confirm(track_id)
-                self._events.on_attention(self._config.id, match, ts)
+                shot = self._make_shot(face, frame_bgr, ts, embedding)
+                self._events.on_attention(shot, match)
             except Exception:
                 logger.exception("Error checking attention for camera %s", self._config.id)
 

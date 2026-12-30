@@ -9,6 +9,7 @@ from ha_vision_engine.contracts import CameraStatus, FaceShot, Match, VisionSett
 from ha_vision_engine.store import FaceRepository, MediaStore, PersonRepository
 
 from .face_recorder import FaceObservationRecorder
+from .gaze_samples import GazeSampleStore
 from .redaction import redact_text
 from .state import RuntimeStateStore
 from .ws_hub import WebSocketHub
@@ -28,11 +29,13 @@ class EngineEventBridge:
         faces: FaceRepository,
         media: MediaStore,
         get_settings: Callable[[], VisionSettings],
+        gaze_samples: GazeSampleStore,
         face_recorder: FaceObservationRecorder | None = None,
     ) -> None:
         self._state = state_store
         self._ws = ws_hub
         self._get_settings = get_settings
+        self._gaze_samples = gaze_samples
         self._persons = persons
         self._recorder = face_recorder or FaceObservationRecorder(
             persons=persons,
@@ -89,19 +92,20 @@ class EngineEventBridge:
         if obs.face_id is not None:
             self._ws.publish_from_thread({"type": "faces_changed"})
 
-    def on_attention(self, camera_id: str, match: Match, ts: float) -> None:
+    def on_attention(self, shot: FaceShot, match: Match) -> None:
         """Announce that a known person keeps looking at the camera."""
         person = self._persons.get_person(match.person_id) if match.person_id else None
         if person is None:
             return
+        self._gaze_samples.remember(shot)
         self._ws.publish_from_thread(
             {
                 "type": "attention",
-                "camera": camera_id,
+                "camera": shot.camera_id,
                 "person_id": person.id,
                 "person": person.name,
                 "confidence": round(float(match.score), 4),
-                "ts": float(ts),
+                "ts": shot.ts,
             }
         )
 

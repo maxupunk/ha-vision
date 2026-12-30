@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from homeassistant.components import frontend
 from homeassistant.core import HomeAssistant
+from homeassistant.loader import async_get_integration
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
@@ -36,7 +37,9 @@ async def test_async_setup_panel_registers_panel_and_static_assets(
     assert panel.require_admin is True
     custom_cfg = panel.config["_panel_custom"]
     assert custom_cfg["name"] == PANEL_WEBCOMPONENT_NAME
-    assert VERSION == "0.5.1"
+    # The panel address uses VERSION to refresh browser caches: it must follow the release.
+    integration = await async_get_integration(hass, "ha_vision")
+    assert integration.version == VERSION
     assert custom_cfg["module_url"] == f"{STATIC_URL_PATH}/ha-vision-panel.js?v={VERSION}"
 
     # Verify static JS module is served by Home Assistant HTTP server

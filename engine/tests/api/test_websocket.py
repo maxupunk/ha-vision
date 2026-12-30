@@ -182,8 +182,12 @@ def test_attention_event_and_camera_option(
     person_id = client.post("/api/persons", json={"name": "Ana"}).json()["id"]
     with client.websocket_connect("/api/ws") as ws:
         ws.receive_json()
-        engine.events.on_attention("lab", Match(person_id="removed", score=0.9), 1.0)
-        engine.events.on_attention("lab", Match(person_id=person_id, score=0.81234), 2.0)
+        engine.events.on_attention(
+            make_shot(camera_id="lab", ts=1.0), Match(person_id="removed", score=0.9)
+        )
+        engine.events.on_attention(
+            make_shot(camera_id="lab", ts=2.0), Match(person_id=person_id, score=0.81234)
+        )
         assert ws.receive_json() == {
             "type": "attention",
             "camera": "lab",
@@ -192,3 +196,10 @@ def test_attention_event_and_camera_option(
             "confidence": 0.8123,
             "ts": 2.0,
         }
+
+    # Only a gaze that was announced can be labelled, and only once.
+    def label(ts: float) -> int:
+        payload = {"ts": ts, "intended": False}
+        return client.post("/api/cameras/lab/gaze_label", json=payload).status_code
+
+    assert [label(1.0), label(2.0), label(2.0)] == [404, 201, 404]

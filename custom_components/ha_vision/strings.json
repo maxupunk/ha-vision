@@ -214,6 +214,24 @@
           "description": "Seconds to wait for a clear frontal face."
         }
       }
+    },
+    "label_gaze": {
+      "name": "Label gaze detection",
+      "description": "Tell whether a gaze event was really meant for the camera. The photo and head angles are kept to tune the detection.",
+      "fields": {
+        "camera": {
+          "name": "Camera",
+          "description": "Camera slug or display name."
+        },
+        "timestamp": {
+          "name": "Timestamp",
+          "description": "The timestamp of the ha_vision_attention event."
+        },
+        "intended": {
+          "name": "Intended",
+          "description": "On if the person was addressing the camera, off if it was a mistake."
+        }
+      }
     }
   },
   "exceptions": {

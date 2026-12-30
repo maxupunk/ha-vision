@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "ha_vision"
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 
 DEFAULT_PORT = 8765
 CONF_API_KEY = "api_key"
@@ -99,6 +99,7 @@ CAMERA_UNAVAILABLE_STATUSES = frozenset({CAMERA_STATUS_OFFLINE, CAMERA_STATUS_ER
 # Services & Assist intent
 SERVICE_IDENTIFY = "identify"
 SERVICE_CAPTURE_SAMPLE = "capture_sample"
+SERVICE_LABEL_GAZE = "label_gaze"
 INTENT_WHO_IS_THERE = "HaVisionWhoIsThere"
 
 # Platforms

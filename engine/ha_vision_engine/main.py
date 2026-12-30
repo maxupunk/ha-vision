@@ -24,6 +24,7 @@ from ha_vision_engine.services import (
     EngineEventBridge,
     FaceIndexProtocol,
     FaceObservationRecorder,
+    GazeSampleStore,
     RuntimeStateStore,
     VisionService,
     WebSocketHub,
@@ -159,6 +160,7 @@ def create_app(
 
     state_store = RuntimeStateStore()
     ws_hub = WebSocketHub()
+    gaze_samples = GazeSampleStore(resolved_data_dir)
 
     resolved_index = (
         face_index
@@ -187,6 +189,7 @@ def create_app(
         faces=face_repo,
         media=media,
         get_settings=_get_live_settings,
+        gaze_samples=gaze_samples,
         face_recorder=face_recorder,
     )
 
@@ -203,6 +206,7 @@ def create_app(
         ws_hub=ws_hub,
         face_index=resolved_index,
         engine=engine,
+        gaze_samples=gaze_samples,
         default_settings=default_settings,
         face_recorder=face_recorder,
     )

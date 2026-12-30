@@ -104,6 +104,13 @@ class CaptureSampleRequestSchema(BaseModel):
     duration_s: float = Field(default=3.0, gt=0.0, le=30.0)
 
 
+class GazeLabelSchema(BaseModel):
+    """Payload for ``POST /api/cameras/{id}/gaze_label``."""
+
+    ts: float
+    intended: bool
+
+
 class PersonCreateSchema(BaseModel):
     """Payload for ``POST /api/persons``."""
 

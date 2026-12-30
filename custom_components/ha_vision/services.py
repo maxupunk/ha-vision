@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -11,11 +14,12 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from homeassistant.helpers.typing import VolDictType
 from homeassistant.util import slugify
 import voluptuous as vol
 
 from .api import EngineConnectionError, EngineError
-from .const import DOMAIN, SERVICE_CAPTURE_SAMPLE, SERVICE_IDENTIFY
+from .const import DOMAIN, SERVICE_CAPTURE_SAMPLE, SERVICE_IDENTIFY, SERVICE_LABEL_GAZE
 from .entity import camera_device_identifier
 from .hub import HaVisionConfigEntry
 from .models import Person
@@ -23,6 +27,8 @@ from .models import Person
 ATTR_CAMERA = "camera"
 ATTR_PERSON = "person"
 ATTR_DURATION_S = "duration_s"
+ATTR_TIMESTAMP = "timestamp"
+ATTR_INTENDED = "intended"
 
 _QUERY_FILLER_SLUGS: frozenset[str] = frozenset(
     {
@@ -45,29 +51,27 @@ _QUERY_FILLER_SLUGS: frozenset[str] = frozenset(
 )
 _MIN_PARTIAL_TOKEN_LEN = 3
 
-SERVICE_IDENTIFY_SCHEMA = vol.Schema(
-    {
-        vol.Optional(ATTR_CAMERA): cv.string,
-        vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
-            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
-        ),
-        vol.Optional("entity_id"): cv.entity_ids,
-        vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
-        vol.Optional("area_id"): vol.All(cv.ensure_list, [cv.string]),
-    },
+_CAMERA_FIELDS: VolDictType = {
+    vol.Optional(ATTR_CAMERA): cv.string,
+    vol.Optional("entity_id"): cv.entity_ids,
+    vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
+    vol.Optional("area_id"): vol.All(cv.ensure_list, [cv.string]),
+}
+_DURATION_FIELD: VolDictType = {
+    vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
+        vol.Coerce(float), vol.Range(min=0.5, max=15.0)
+    ),
+}
+SERVICE_IDENTIFY_SCHEMA = vol.Schema({**_CAMERA_FIELDS, **_DURATION_FIELD}, extra=vol.ALLOW_EXTRA)
+SERVICE_CAPTURE_SAMPLE_SCHEMA = vol.Schema(
+    {**_CAMERA_FIELDS, **_DURATION_FIELD, vol.Required(ATTR_PERSON): cv.string},
     extra=vol.ALLOW_EXTRA,
 )
-
-SERVICE_CAPTURE_SAMPLE_SCHEMA = vol.Schema(
+SERVICE_LABEL_GAZE_SCHEMA = vol.Schema(
     {
-        vol.Optional(ATTR_CAMERA): cv.string,
-        vol.Required(ATTR_PERSON): cv.string,
-        vol.Optional(ATTR_DURATION_S, default=3.0): vol.All(
-            vol.Coerce(float), vol.Range(min=0.5, max=15.0)
-        ),
-        vol.Optional("entity_id"): cv.entity_ids,
-        vol.Optional("device_id"): vol.All(cv.ensure_list, [cv.string]),
-        vol.Optional("area_id"): vol.All(cv.ensure_list, [cv.string]),
+        **_CAMERA_FIELDS,
+        vol.Required(ATTR_TIMESTAMP): vol.Coerce(float),
+        vol.Required(ATTR_INTENDED): cv.boolean,
     },
     extra=vol.ALLOW_EXTRA,
 )
@@ -273,14 +277,11 @@ async def resolve_person(entry: HaVisionConfigEntry, person_query: str) -> Perso
     return _find()
 
 
-async def _async_handle_identify(call: ServiceCall) -> ServiceResponse:
-    """Handle ha_vision.identify service call."""
-    hass = call.hass
+def _resolve_call_camera(call: ServiceCall) -> tuple[HaVisionConfigEntry, str, str]:
+    """Resolve the camera an action was called for."""
     camera_query = call.data.get(ATTR_CAMERA)
-    duration_s = float(call.data.get(ATTR_DURATION_S, 3.0))
-
     resolved = resolve_camera(
-        hass,
+        call.hass,
         camera_query=camera_query,
         entity_ids=call.data.get("entity_id"),
         device_ids=call.data.get("device_id"),
@@ -292,10 +293,14 @@ async def _async_handle_identify(call: ServiceCall) -> ServiceResponse:
             translation_key="camera_not_found",
             translation_placeholders={"camera": str(camera_query or "target")},
         )
+    return resolved
 
-    entry, camera_id, camera_name = resolved
+
+@contextmanager
+def _engine_errors() -> Iterator[None]:
+    """Turn engine failures into errors Home Assistant can show."""
     try:
-        results = await entry.runtime_data.client.identify(camera_id, duration_s=duration_s)
+        yield
     except EngineConnectionError as err:
         raise HomeAssistantError(
             translation_domain=DOMAIN,
@@ -308,6 +313,14 @@ async def _async_handle_identify(call: ServiceCall) -> ServiceResponse:
             translation_placeholders={"detail": err.message},
         ) from err
 
+
+async def _async_handle_identify(call: ServiceCall) -> ServiceResponse:
+    """Handle ha_vision.identify service call."""
+    entry, camera_id, camera_name = _resolve_call_camera(call)
+    with _engine_errors():
+        results = await entry.runtime_data.client.identify(
+            camera_id, duration_s=call.data[ATTR_DURATION_S]
+        )
     return {
         "camera_id": camera_id,
         "camera_name": camera_name,
@@ -317,26 +330,8 @@ async def _async_handle_identify(call: ServiceCall) -> ServiceResponse:
 
 async def _async_handle_capture_sample(call: ServiceCall) -> ServiceResponse:
     """Handle ha_vision.capture_sample service call."""
-    hass = call.hass
-    camera_query = call.data.get(ATTR_CAMERA)
-    person_query = str(call.data[ATTR_PERSON])
-    duration_s = float(call.data.get(ATTR_DURATION_S, 3.0))
-
-    resolved = resolve_camera(
-        hass,
-        camera_query=camera_query,
-        entity_ids=call.data.get("entity_id"),
-        device_ids=call.data.get("device_id"),
-        area_ids=call.data.get("area_id"),
-    )
-    if resolved is None:
-        raise ServiceValidationError(
-            translation_domain=DOMAIN,
-            translation_key="camera_not_found",
-            translation_placeholders={"camera": str(camera_query or "target")},
-        )
-
-    entry, camera_id, _camera_name = resolved
+    entry, camera_id, _camera_name = _resolve_call_camera(call)
+    person_query = call.data[ATTR_PERSON]
     person = await resolve_person(entry, person_query)
     if person is None:
         raise ServiceValidationError(
@@ -344,24 +339,20 @@ async def _async_handle_capture_sample(call: ServiceCall) -> ServiceResponse:
             translation_key="person_not_found",
             translation_placeholders={"person": person_query},
         )
-
-    try:
+    with _engine_errors():
         sample = await entry.runtime_data.client.capture_sample(
-            camera_id, person.id, duration_s=duration_s
+            camera_id, person.id, duration_s=call.data[ATTR_DURATION_S]
         )
-    except EngineConnectionError as err:
-        raise HomeAssistantError(
-            translation_domain=DOMAIN,
-            translation_key="engine_unreachable",
-        ) from err
-    except EngineError as err:
-        raise HomeAssistantError(
-            translation_domain=DOMAIN,
-            translation_key="engine_error",
-            translation_placeholders={"detail": err.message},
-        ) from err
-
     return sample.to_dict()
+
+
+async def _async_handle_label_gaze(call: ServiceCall) -> None:
+    """Handle ha_vision.label_gaze service call."""
+    entry, camera_id, _camera_name = _resolve_call_camera(call)
+    with _engine_errors():
+        await entry.runtime_data.client.label_gaze(
+            camera_id, call.data[ATTR_TIMESTAMP], call.data[ATTR_INTENDED]
+        )
 
 
 def async_register_services(hass: HomeAssistant) -> None:
@@ -381,4 +372,11 @@ def async_register_services(hass: HomeAssistant) -> None:
             _async_handle_capture_sample,
             schema=SERVICE_CAPTURE_SAMPLE_SCHEMA,
             supports_response=SupportsResponse.OPTIONAL,
+        )
+    if not hass.services.has_service(DOMAIN, SERVICE_LABEL_GAZE):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_LABEL_GAZE,
+            _async_handle_label_gaze,
+            schema=SERVICE_LABEL_GAZE_SCHEMA,
         )

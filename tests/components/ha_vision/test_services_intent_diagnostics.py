@@ -12,6 +12,7 @@ from custom_components.ha_vision.const import (
     INTENT_WHO_IS_THERE,
     SERVICE_CAPTURE_SAMPLE,
     SERVICE_IDENTIFY,
+    SERVICE_LABEL_GAZE,
 )
 from custom_components.ha_vision.diagnostics import async_get_config_entry_diagnostics
 from custom_components.ha_vision.entity import camera_device_identifier
@@ -72,6 +73,14 @@ async def test_services_identify_and_capture_sample(hass: HomeAssistant) -> None
     )
     assert sample_resp["id"] == "s_captured_1"
     assert fake_client.capture_calls == [("recepcao_assistencia", "p_maxuel", 4.0)]
+
+    await hass.services.async_call(
+        DOMAIN,
+        SERVICE_LABEL_GAZE,
+        {"camera": "recepcao_assistencia", "timestamp": "1798644043.5682092", "intended": False},
+        blocking=True,
+    )
+    assert fake_client.gaze_labels == [("recepcao_assistencia", 1798644043.5682092, False)]
 
     # Unknown camera raises ServiceValidationError
     with pytest.raises(ServiceValidationError):

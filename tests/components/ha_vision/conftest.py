@@ -69,6 +69,7 @@ class FakeEngineClient:
         self.enabled_calls: list[tuple[str, bool]] = []
         self.identify_calls: list[tuple[str, float]] = []
         self.capture_calls: list[tuple[str, str, float]] = []
+        self.gaze_labels: list[tuple[str, float, bool]] = []
 
         self.persons: list[Person] = [
             Person(
@@ -114,6 +115,9 @@ class FakeEngineClient:
     async def identify(self, camera_id: str, duration_s: float = 3.0) -> list[IdentifyResult]:
         self.identify_calls.append((camera_id, duration_s))
         return list(self.identify_results)
+
+    async def label_gaze(self, camera_id: str, ts: float, intended: bool) -> None:
+        self.gaze_labels.append((camera_id, ts, intended))
 
     async def capture_sample(
         self,

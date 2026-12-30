@@ -133,9 +133,10 @@ def test_worker_reports_known_people_and_keeps_the_stream_open(
             assert _wait_until(lambda: reader.stopped_count >= 1)
         assert len(events.attentions) == expected
         if expected:
-            camera_id, match, ts = events.attentions[0]
-            assert (camera_id, match.person_id) == ("lab", "maxuel")
-            assert 11.0 <= ts <= 12.5
+            shot, match = events.attentions[0]
+            assert (shot.camera_id, match.person_id) == ("lab", "maxuel")
+            assert shot.bbox == bbox and shot.snapshot_jpeg
+            assert 11.0 <= shot.ts <= 12.5
         # Toggling detection keeps the option.
         engine.set_enabled("lab", False)
         assert engine._cameras["lab"].attention is attention

@@ -40,6 +40,7 @@ from .schemas import (
     CameraPatchSchema,
     CaptureSampleRequestSchema,
     EngineConfigSchema,
+    GazeLabelSchema,
     IdentifyRequestSchema,
     PersonCreateSchema,
     PersonUpdateSchema,
@@ -233,6 +234,19 @@ async def capture_sample(
         person_id=payload.person_id,
         duration_s=payload.duration_s,
     )
+
+
+@_auth_router.post(
+    "/api/cameras/{camera_id}/gaze_label",
+    status_code=status.HTTP_201_CREATED,
+)
+async def label_gaze(
+    camera_id: str,
+    payload: GazeLabelSchema,
+    service: VisionService = Depends(_get_service),
+) -> dict[str, Any]:
+    """Tell whether a reported gaze was really meant for the camera."""
+    return await service.label_gaze(camera_id, ts=payload.ts, intended=payload.intended)
 
 
 # ----------------------------------------------------------------------

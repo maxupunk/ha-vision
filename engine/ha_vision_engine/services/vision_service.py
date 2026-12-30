@@ -37,6 +37,7 @@ from ha_vision_engine.store.repositories import DuplicatePersonError
 
 from .errors import BadRequestError, ConflictError, InvalidInputError, NotFoundError
 from .face_recorder import FaceObservationRecorder
+from .gaze_samples import GazeSampleStore
 from .state import RuntimeStateStore
 from .ws_hub import WebSocketHub
 
@@ -70,6 +71,7 @@ class VisionService:
         ws_hub: WebSocketHub,
         face_index: FaceIndexProtocol,
         engine: VisionEngineProtocol,
+        gaze_samples: GazeSampleStore,
         default_settings: VisionSettings | None = None,
         face_recorder: FaceObservationRecorder | None = None,
     ) -> None:
@@ -82,6 +84,7 @@ class VisionService:
         self._ws_hub = ws_hub
         self._face_index = face_index
         self._engine = engine
+        self._gaze_samples = gaze_samples
         self._face_recorder = face_recorder or FaceObservationRecorder(
             persons=person_repo,
             faces=face_repo,
@@ -303,6 +306,14 @@ class VisionService:
         self._clear_engine_cooldown()
         await self._ws_hub.broadcast({"type": "persons_changed"})
         return self._serialize_sample(sample)
+
+    async def label_gaze(self, camera_id: str, *, ts: float, intended: bool) -> dict[str, Any]:
+        """Save a reported gaze as an example of a right or wrong detection."""
+        self._require_camera(camera_id)
+        label = await asyncio.to_thread(
+            self._gaze_samples.label, camera_id, ts, intended=intended
+        )
+        return {"camera_id": camera_id, "label": label}
 
     # ------------------------------------------------------------------
     # Persons & Samples

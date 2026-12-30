@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from ha_vision_engine import __version__
 from ha_vision_engine.contracts import Match, VisionEngineProtocol, VisionSettings
 from ha_vision_engine.services.redaction import CredentialRedactionFilter, redact_text
 from ha_vision_engine.store import Database
@@ -44,7 +45,7 @@ def test_health_endpoint_returns_expected_fields(
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["version"] == "0.4.1"
+    assert body["version"] == __version__
     assert body["device"] == engine.device
     assert body["models_loaded"] is True
     assert body["cameras_count"] == 0

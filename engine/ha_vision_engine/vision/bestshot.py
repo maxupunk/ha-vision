@@ -37,6 +37,7 @@ class FaceObservation:
     """A tracked face as seen in the latest processed frame."""
 
     track_id: int
+    bbox: tuple[int, int, int, int]
     quality: FaceQuality
     aligned_bgr: NDArray[np.uint8]
 
@@ -258,7 +259,9 @@ class BestShotSelector:
                 track.last_aligned_gray = aligned_gray
                 track.candidate_count += 1
 
-            self._observations.append(FaceObservation(track.track_id, quality, aligned_bgr))
+            self._observations.append(
+                FaceObservation(track.track_id, det.bbox, quality, aligned_bgr)
+            )
 
             if not track.recognized and quality.passed:
                 candidate = BestShotCandidate(
